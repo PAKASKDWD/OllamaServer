@@ -4,17 +4,27 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
+import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.ResponseBody;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.server.ResponseStatusException;
 
+import com.spring.app.recipes.domain.RecipeEmbedDto;
+import com.spring.app.recipes.service.RecipeEmbedService;
+
+import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 
 @RestController
 @Slf4j
 @RequestMapping("/recipes") // 클래스 상단에 /recipes 필수!
+@RequiredArgsConstructor
 public class AIRecipeController {
+	
+	private final RecipeEmbedService recipeEmbedService;
 
     @PostMapping("/recommend") // 메서드에 /recommend 필수! -> 합쳐서 /hansikmatzip/recipes/recommend
     public List<Map<String, Object>> handleRecommend(@RequestBody Map<String, Object> request) {
@@ -29,5 +39,18 @@ public class AIRecipeController {
         log.info("========================================");
 
         return Collections.emptyList();
+    }
+    
+    @PostMapping("/embed")
+    @ResponseBody
+    public String handleEmbed(@RequestBody List<RecipeEmbedDto> recipes) {
+    	try {
+            int count = recipeEmbedService.embedRecipes(recipes);
+            return "PGVector 적재 완료: " + count + "건";
+        } catch (Exception e) {
+            log.error("PGVector 레시피 적재 실패 : " + e);
+            throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR,
+                    "PGVector 레시피 적재 중 오류가 발생했습니다.", e);
+        }
     }
 }

@@ -72,14 +72,14 @@ public class RecipeServiceImpl implements RecipeService {
 			}
 			
 			// PostgreSQL pgVector 유사 검색
-			List<Map<String, Object>> recipes = recipeMapper.findBySimilarRecipes(vectorString, 5);
+//			List<Map<String, Object>> recipes = recipeMapper.findBySimilarRecipes(vectorString, 5);
 			                                    // 두번째 파리미터값인 5는 LIMIT 의 값으로 PostgreSQL 에서 SELECT 조회 결과의 최대 행(row) 개수를 제한하는 구문으로 사용되어지는 값임.
 			
 			
 			// 사용자가 보유한 재료 목록을 정규화하여 중복되지 않는 Set으로 가져오기
 			// 이를 토대로 추천 레시피에 필요한 전체 재료중 존재하는 재료와 부족한 재료를 알려주기 위한 것에 사용하기 위한것임.
 			Set<String> ownedIngredients = normalizeOwnedIngredients(ingredients);
-			
+/*			
 			for (Map<String, Object> recipe : recipes) {
 				 Object parts = recipe.get("rcp_parts_dtls"); // PostgreSQL pgVector 유사 검색 결과물의 재료정보
 				 
@@ -101,8 +101,10 @@ public class RecipeServiceImpl implements RecipeService {
 				 recipe.put("missingIngredients", missingIngredients);
 				 recipe.put("matchRate", matchRate);				 
 			}
+			*/
 			
-			return recipes;
+//			return recipe;
+			return null;
 			
 		} catch (Exception e) {
 			log.info("recommendRecipes : ", e);
@@ -123,14 +125,15 @@ public class RecipeServiceImpl implements RecipeService {
 			}
 			
 			// 레시피를 Embedding으로 변환
-			float[] vector = embeddingModel.embed(keyword);
-			String vectorString = convertVectorToString(vector);
+//			float[] vector = embeddingModel.embed(keyword);
+//			String vectorString = convertVectorToString(vector);
 			
 			// PostgreSQL pgVector 유사 검색
-			List<Map<String, Object>> recipes =	recipeMapper.findBySimilarRecipes(vectorString, 6);
+//			List<Map<String, Object>> recipes =	recipeMapper.findBySimilarRecipes(vectorString, 6);
 			                                    // 두번째 파리미터값인 6은 LIMIT 의 값으로 PostgreSQL 에서 SELECT 조회 결과의 최대 행(row) 개수를 제한하는 구문으로 사용되어지는 값임.
 
-			return recipes;			
+//			return recipes;			
+			return null;
 		} catch (Exception e) {
 			log.info("recommendRecipes : ", e);
 			
