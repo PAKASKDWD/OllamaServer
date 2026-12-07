@@ -12,7 +12,6 @@ import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 import org.springframework.ai.chat.client.ChatClient;
-import org.springframework.ai.chat.prompt.ChatOptions;
 import org.springframework.ai.document.Document;
 import org.springframework.ai.vectorstore.SearchRequest;
 import org.springframework.ai.vectorstore.VectorStore;
@@ -33,6 +32,8 @@ import tools.jackson.databind.ObjectMapper;
       일반적으로 벡터를 생성한 후 별도의 계산이나 벡터 데이터베이스 검색을 통해 유사도를 구      
 */
 
+
+
 @Service
 @RequiredArgsConstructor
 @Slf4j
@@ -44,7 +45,29 @@ public class RecipeServiceImpl implements RecipeService {
 	private final ChatClient.Builder chatClientBuilder;
 	private final ObjectMapper objectMapper;
 
+	// 검색 설정 (평가 CSV에 함께 기록하기 위해 상수로 공개)
+	public static final int SEARCH_TOP_K = 10;
+	public static final double SIMILARITY_THRESHOLD = 0.3;
+
+	//RecipeServiceImpl.java 내부에 추가
+	public record EvalSnapshot(
+	     String searchQuery,
+	     List<Document> retrievedDocs,
+	     List<Map<String, Object>> topRecipes,
+	     Map<String, String> recipeContexts,
+	     long searchMs,
+	     long llmMs,
+	     long totalMs,
+	     String status,        // OK / NO_RESULT / ERROR
+	     int fallbackCount,    // LLM 추천 이유 생성 실패로 폴백 문구가 쓰인 레시피 수
+	     String errorMessage   // status 가 ERROR 일 때만 값이 있음 (그 외 빈 문자열)
+	) {
+	    public static final String STATUS_OK = "OK";
+	    public static final String STATUS_NO_RESULT = "NO_RESULT";
+	    public static final String STATUS_ERROR = "ERROR";
+	}
 	
+	/*
 	@Override
 	public List<Map<String, Object>> recommendRecipes(List<String> ingredients, String question) {
 		
@@ -142,7 +165,7 @@ public class RecipeServiceImpl implements RecipeService {
 			// Collections.emptyList()는 데이터가 하나도 없는 빈 List를 반환하는 정적(static) 메서드
 		}
 	}
-	
+	*/
 	
 	/**
 	 * 리스트에 있는 여러 개의 재료를 공백을 기준으로 나눔, 데이터 정제과정
@@ -429,9 +452,9 @@ public class RecipeServiceImpl implements RecipeService {
     }
 	
 	
-	private void attachRecommendReasons(List<Map<String, Object>> recipes, String question) {
+	private int attachRecommendReasons(List<Map<String, Object>> recipes, String question) {
         if (recipes.isEmpty()) {
-            return;
+            return 0;
         }
 
         // 프롬프트용 레시피 요약 블록 조립
@@ -491,12 +514,14 @@ public class RecipeServiceImpl implements RecipeService {
         }
 
         // 각 레시피에 추천 이유 주입 (실패 시 Fallback 문구) + 임시 _content 제거
+        int fallbackCount = 0;
         for (Map<String, Object> recipe : recipes) {
             recipe.remove("_content");
             String id = String.valueOf(recipe.get("rcp_seq"));
             String reason = reasonMap.get(id);
 
             if (reason == null || reason.isBlank()) {
+                fallbackCount++;
                 @SuppressWarnings("unchecked")
                 List<String> have = (List<String>) recipe.get("haveIngredients");
                 String haveText = (have == null || have.isEmpty()) ? "선택한 재료" : String.join(", ", have);
@@ -504,6 +529,7 @@ public class RecipeServiceImpl implements RecipeService {
             }
             recipe.put("recommendReason", reason);
         }
+        return fallbackCount;
     }	
 	
 	
@@ -543,4 +569,94 @@ public class RecipeServiceImpl implements RecipeService {
         }
         return null;
     }
+	
+	
+	
+	
+	// ===================== 평가 파이프라인 용 메서드
+	
+	@Override
+	public List<Map<String, Object>> recommendRecipes(List<String> ingredients, String question) {
+	    return recommendWithEval(ingredients, question).topRecipes();
+	}
+
+	public EvalSnapshot recommendWithEval(List<String> ingredients, String question) {
+	    long totalStart = System.currentTimeMillis();
+	    try {
+	        String textIngredients = convertIngredients(ingredients);
+	        String textQuestion = cleanQuestionForEmbedding(question);
+	        String searchQuery = textQuestion.isEmpty()
+	                ? "재료: " + textIngredients
+	                : textQuestion + "\n재료: " + textIngredients;
+
+	        long searchStart = System.currentTimeMillis();
+	        List<Document> docs = vectorStore.similaritySearch(
+	                SearchRequest.builder()
+	                        .query(searchQuery)
+	                        .topK(SEARCH_TOP_K)
+	                        .similarityThreshold(SIMILARITY_THRESHOLD)
+	                        .build()
+	        );
+	        long searchMs = System.currentTimeMillis() - searchStart;
+
+	        if (docs == null || docs.isEmpty()) {
+	            return new EvalSnapshot(searchQuery, Collections.emptyList(), Collections.emptyList(),
+	                    Collections.emptyMap(), searchMs, 0L, System.currentTimeMillis() - totalStart,
+	                    EvalSnapshot.STATUS_NO_RESULT, 0, "");
+	        }
+
+	        Set<String> ownedIngredients = normalizeOwnedIngredients(ingredients);
+	        List<Map<String, Object>> results = new ArrayList<>();
+	        Map<String, String> contextMap = new java.util.HashMap<>();
+
+	        for (Document doc : docs) {
+	            Map<String, Object> meta = doc.getMetadata();
+	            Object rawIngredients = meta.get("ingredients");
+	            List<String> requiredIngredients = (rawIngredients instanceof List<?> list)
+	                    ? list.stream().map(String::valueOf).collect(Collectors.toList())
+	                    : Collections.emptyList();
+
+	            List<String> haveIngredients = calculateHaveIngredients(requiredIngredients, ownedIngredients);
+	            List<String> missingIngredients = calculateMissingIngredients(requiredIngredients, ownedIngredients);
+	            int matchRate = calculateMatchRate(requiredIngredients, haveIngredients);
+
+	            String typeCa = "";
+	            String recipeCa = "";
+	            if (meta.get("categories") instanceof List<?> cats) {
+	                if (cats.size() > 1 && cats.get(1) != null) typeCa = String.valueOf(cats.get(1));
+	                if (cats.size() > 3 && cats.get(3) != null) recipeCa = String.valueOf(cats.get(3));
+	            }
+
+	            Map<String, Object> recipeMap = new java.util.HashMap<>();
+	            recipeMap.put("rcp_seq", meta.get("recipeId"));
+	            recipeMap.put("rcp_nm", meta.get("title"));
+	            recipeMap.put("rcp_pat2", typeCa);
+	            recipeMap.put("rcp_way2", recipeCa);
+	            recipeMap.put("att_file_no_main", meta.get("imageFile"));
+	            recipeMap.put("haveIngredients", haveIngredients);
+	            recipeMap.put("missingIngredients", missingIngredients);
+	            recipeMap.put("matchRate", matchRate);
+	            recipeMap.put("_content", doc.getText());
+
+	            contextMap.put(String.valueOf(meta.get("recipeId")), doc.getText());
+	            results.add(recipeMap);
+	        }
+
+	        results.sort((a, b) -> Integer.compare((int) b.get("matchRate"), (int) a.get("matchRate")));
+	        List<Map<String, Object>> topRecipes = results.stream().limit(5).collect(Collectors.toList());
+
+	        long llmStart = System.currentTimeMillis();
+	        int fallbackCount = attachRecommendReasons(topRecipes, textQuestion);
+	        long llmMs = System.currentTimeMillis() - llmStart;
+
+	        return new EvalSnapshot(searchQuery, docs, topRecipes, contextMap,
+	                searchMs, llmMs, System.currentTimeMillis() - totalStart,
+	                EvalSnapshot.STATUS_OK, fallbackCount, "");
+	    } catch (Exception e) {
+	        log.error("recommendWithEval 실패", e);
+	        return new EvalSnapshot("", Collections.emptyList(), Collections.emptyList(),
+	                Collections.emptyMap(), 0L, 0L, System.currentTimeMillis() - totalStart,
+	                EvalSnapshot.STATUS_ERROR, 0, e.getClass().getSimpleName() + ": " + e.getMessage());
+	    }
+	}
 }
