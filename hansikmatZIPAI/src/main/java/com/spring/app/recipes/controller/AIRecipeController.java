@@ -1,6 +1,5 @@
 package com.spring.app.recipes.controller;
 
-import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
@@ -14,6 +13,7 @@ import org.springframework.web.server.ResponseStatusException;
 
 import com.spring.app.recipes.domain.RecipeEmbedDto;
 import com.spring.app.recipes.service.RecipeEmbedService;
+import com.spring.app.recipes.service.RecipeService;
 
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -25,6 +25,7 @@ import lombok.extern.slf4j.Slf4j;
 public class AIRecipeController {
 	
 	private final RecipeEmbedService recipeEmbedService;
+	private final RecipeService recipeService;
 
     @PostMapping("/recommend") // 메서드에 /recommend 필수! -> 합쳐서 /hansikmatzip/recipes/recommend
     public List<Map<String, Object>> handleRecommend(@RequestBody Map<String, Object> request) {
@@ -38,7 +39,7 @@ public class AIRecipeController {
         log.info("[8004 AI 서버 수신 확인] question    : {}", question);
         log.info("========================================");
 
-        return Collections.emptyList();
+        return recipeService.recommendRecipes(ingredients, question);
     }
     
     @PostMapping("/embed")

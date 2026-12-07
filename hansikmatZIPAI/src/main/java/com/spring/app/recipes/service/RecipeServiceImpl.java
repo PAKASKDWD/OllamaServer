@@ -11,6 +11,8 @@ import java.util.Set;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
+import org.springframework.ai.chat.client.ChatClient;
+import org.springframework.ai.chat.prompt.ChatOptions;
 import org.springframework.ai.document.Document;
 import org.springframework.ai.vectorstore.SearchRequest;
 import org.springframework.ai.vectorstore.VectorStore;
@@ -18,6 +20,8 @@ import org.springframework.stereotype.Service;
 
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.ObjectMapper;
 
 /*
   ## EmbeddingModel
@@ -37,6 +41,8 @@ public class RecipeServiceImpl implements RecipeService {
 	private final VectorStore vectorStore; // RecipeMapper, EmbeddingModel 대신 VectorStore 주입
 	// EmbeddingModel 은 사용자가 선택한 재료 및 질문에 대한 원본 데이터를 벡터로 변환하는 임베딩을 위한 임베딩 모델
 	
+	private final ChatClient.Builder chatClientBuilder;
+	private final ObjectMapper objectMapper;
 
 	
 	@Override
@@ -51,18 +57,18 @@ public class RecipeServiceImpl implements RecipeService {
 			
 			String textQuestion = cleanQuestionForEmbedding(question);
 			
-			// 1. 질문 유무에 따른 검색 쿼리 조립
+			// 1. 질문 유무에 따른 검색 쿼리 조합
 			String searchQuery = textQuestion.isEmpty()
-					? "주재료: " + textIngredients
-					: "요청 조건: " + textQuestion + " / 주재료: " + textIngredients;
-
+					? "재료: " + textIngredients
+					: textQuestion + "\n재료: " + textIngredients;
 			log.info("[VectorStore 검색 쿼리] {}", searchQuery);
 			
-			// 2. PGVector 유사도 검색 실행 (후보 최대 10개 조회)
+			// 2. PGVector 유사도 검색 실행 (후보 최대 15개 조회)
 			List<Document> docs = vectorStore.similaritySearch(
 					SearchRequest.builder()
 							.query(searchQuery)
-							.topK(10)
+							.topK(15)
+							.similarityThreshold(0.3)
 							.build()
 			);
 			
@@ -79,61 +85,56 @@ public class RecipeServiceImpl implements RecipeService {
 			// 사용자가 보유한 재료 목록을 정규화하여 중복되지 않는 Set으로 가져오기
 			// 이를 토대로 추천 레시피에 필요한 전체 재료중 존재하는 재료와 부족한 재료를 알려주기 위한 것에 사용하기 위한것임.
 			Set<String> ownedIngredients = normalizeOwnedIngredients(ingredients);
-/*			
-			for (Map<String, Object> recipe : recipes) {
-				 Object parts = recipe.get("rcp_parts_dtls"); // PostgreSQL pgVector 유사 검색 결과물의 재료정보
-				 
-				 String partsText = parts == null ? "" : parts.toString();  // PostgreSQL pgVector 유사 검색 결과물의 재료정보를 String 타입으로 변환한것 
-				 
-				 // 레시피에 필요한 전체 재료
-				 List<String> requiredIngredients = parseIngredients(partsText);
-
-				 // 레시피에 필요한 재료 중 내가 가지고 있는 재료만 추출 
-				 List<String> haveIngredients = calculateHaveIngredients(requiredIngredients, ownedIngredients);
-
-				 // 레시피에 필요한 재료 중 내가 가지고 있지 않는 재료만 추출 
-				 List<String> missingIngredients = calculateMissingIngredients(requiredIngredients, ownedIngredients);
-
-				 // 재료 일치율 (0~100 정수 백분율)
-				 int matchRate = calculateMatchRate(requiredIngredients, haveIngredients);
-
-				 recipe.put("haveIngredients", haveIngredients);
-				 recipe.put("missingIngredients", missingIngredients);
-				 recipe.put("matchRate", matchRate);				 
-			}
-			*/
 			
-//			return recipe;
-			return null;
+			List<Map<String , Object>> results = new ArrayList<>();
 			
-		} catch (Exception e) {
-			log.info("recommendRecipes : ", e);
+			// metadata 꺼내기 + 재료 일치율 계산
+			for(Document doc : docs) {
+				Map<String, Object> meta = doc.getMetadata();
+				
+				// metadata.ingredients 는 반환형이 ? 임 아무거나 들어올 수 있음
+				// List<String> 형변환 해야 한다.
+				Object rawIngredients = meta.get("ingredients");
+				List<String> requiredIngredients = (rawIngredients instanceof List<?> list)
+						? list.stream().map(String::valueOf).collect(Collectors.toList())
+								: Collections.emptyList();
+				
+				List<String> haveIngredients = calculateHaveIngredients(requiredIngredients, ownedIngredients);
+				List<String> missingIngredients = calculateMissingIngredients(requiredIngredients, ownedIngredients);
+                int matchRate = calculateMatchRate(requiredIngredients, haveIngredients);			
 			
-			return Collections.emptyList();
-			// Collections.emptyList()는 데이터가 하나도 없는 빈 List를 반환하는 정적(static) 메서드
-		}
-	}
-	
-	
-	@Override
-	public List<Map<String, Object>> recommendRecipes(String keyword) {
-		// 검색 문자열을 이용한 레시피 유사 검색
-		// 검색 문자열 예 : 돼지고기 두부 김치 대파 양파를 이용할 수 있는 레시피
-		try {
-			if(keyword == null || keyword.isBlank()) {
-				 return Collections.emptyList();
+                // metadata.categories 
+                String typeCa = "";
+                String recipeCa = "";
+                if (meta.get("categories") instanceof List<?> cats) {
+                    if (cats.size() > 1 && cats.get(1) != null) typeCa = String.valueOf(cats.get(1));
+                    if (cats.size() > 3 && cats.get(3) != null) recipeCa = String.valueOf(cats.get(3));
+                }
+                
+             // 8000번 JS(renderRecipes)가 기대하는 키 이름에 맞춰 조립
+                Map<String, Object> recipeMap = new java.util.HashMap<>();
+                recipeMap.put("rcp_seq", meta.get("recipeId"));
+                recipeMap.put("rcp_nm", meta.get("title"));
+                recipeMap.put("rcp_pat2", typeCa);
+                recipeMap.put("rcp_way2", recipeCa);
+                recipeMap.put("att_file_no_main", meta.get("imageFile"));
+                recipeMap.put("haveIngredients", haveIngredients);
+                recipeMap.put("missingIngredients", missingIngredients);
+                recipeMap.put("matchRate", matchRate);
+                recipeMap.put("_content", doc.getText());
+                
+                results.add(recipeMap);
 			}
 			
-			// 레시피를 Embedding으로 변환
-//			float[] vector = embeddingModel.embed(keyword);
-//			String vectorString = convertVectorToString(vector);
-			
-			// PostgreSQL pgVector 유사 검색
-//			List<Map<String, Object>> recipes =	recipeMapper.findBySimilarRecipes(vectorString, 6);
-			                                    // 두번째 파리미터값인 6은 LIMIT 의 값으로 PostgreSQL 에서 SELECT 조회 결과의 최대 행(row) 개수를 제한하는 구문으로 사용되어지는 값임.
+			// 재료 일치율 높은 순으로 재정렬 (동점이면 벡터 유사도 순 유지) 후 상위 5건 반환
+			results.sort((a, b) -> Integer.compare((int) b.get("matchRate"), (int) a.get("matchRate")));
+            List<Map<String, Object>> topRecipes = results.stream().limit(5).collect(Collectors.toList());
+						
+         //  ChatClient(qwen2.5:3b)로 추천 이유 일괄 생성
+            attachRecommendReasons(topRecipes, textQuestion);
 
-//			return recipes;			
-			return null;
+            return topRecipes;
+            
 		} catch (Exception e) {
 			log.info("recommendRecipes : ", e);
 			
@@ -427,4 +428,119 @@ public class RecipeServiceImpl implements RecipeService {
 		return (int) Math.round(haveIngredients.size() * 100.0 / requiredIngredients.size());
     }
 	
+	
+	private void attachRecommendReasons(List<Map<String, Object>> recipes, String question) {
+        if (recipes.isEmpty()) {
+            return;
+        }
+
+        // 프롬프트용 레시피 요약 블록 조립
+        StringBuilder contextBuilder = new StringBuilder();
+        for (Map<String, Object> recipe : recipes) {
+            contextBuilder.append("- recipeId: ").append(recipe.get("rcp_seq"))
+                    .append(" | 제목: ").append(recipe.get("rcp_nm"))
+                    .append(" | 일치율: ").append(recipe.get("matchRate")).append("%")
+                    .append(" | 보유재료: ").append(recipe.get("haveIngredients"))
+                    .append(" | 부족재료: ").append(recipe.get("missingIngredients"))
+                    .append("\n  정보: ").append(String.valueOf(recipe.get("_content")).replace("\n", " / "))
+                    .append("\n");
+        }
+
+        String userPrompt = String.format("""
+                너는 한식맛ZIP AI 요리 도우미야.
+                반드시 아래 제공된 레시피 정보와 보유/부족 재료 목록에만 근거해서 각 레시피의 추천 이유를 1~2문장(60자 내외)으로 작성해.
+                제공되지 않은 재료, 조리 순서, 효능은 절대 지어내지 마.
+
+                [사용자 질문]: %s
+                [추천 후보 레시피]:
+                %s
+                [출력 규칙]:
+                - 반드시 아래 JSON 배열 형식으로만 응답하고 다른 설명은 절대 붙이지 마.
+                [{"recipeId": 1, "recommendReason": "..."}]
+                """,
+                question.isEmpty() ? "보유 재료로 만들 수 있는 요리 추천" : question,
+                contextBuilder.toString()
+        );
+
+        Map<String, String> reasonMap = new java.util.HashMap<>();
+        try {
+            ChatClient chatClient = chatClientBuilder.build();
+            String rawResponse = chatClient.prompt()
+                    .user(userPrompt)
+                    .call()
+                    .content();
+
+            log.info("LLM 추천 이유 원본 응답: {}", rawResponse);
+
+            String jsonArray = extractFirstJsonArray(rawResponse);
+            if (jsonArray != null) {
+            	List<Map<String, Object>> parsed = objectMapper.readValue(
+                        jsonArray,
+                        new TypeReference<List<Map<String, Object>>>() {}
+                );
+                for (Map<String, Object> item : parsed) {
+                    String id = String.valueOf(item.get("recipeId"));
+                    String reason = item.get("recommendReason") == null ? "" : String.valueOf(item.get("recommendReason")).trim();
+                    if (!reason.isEmpty()) {
+                        reasonMap.put(id, reason);
+                    }
+                }
+            }
+        } catch (Exception e) {
+            log.warn("추천 이유 LLM 생성/파싱 실패 (기본 문구로 대체) : {}", e.getMessage());
+        }
+
+        // 각 레시피에 추천 이유 주입 (실패 시 Fallback 문구) + 임시 _content 제거
+        for (Map<String, Object> recipe : recipes) {
+            recipe.remove("_content");
+            String id = String.valueOf(recipe.get("rcp_seq"));
+            String reason = reasonMap.get(id);
+
+            if (reason == null || reason.isBlank()) {
+                @SuppressWarnings("unchecked")
+                List<String> have = (List<String>) recipe.get("haveIngredients");
+                String haveText = (have == null || have.isEmpty()) ? "선택한 재료" : String.join(", ", have);
+                reason = String.format("보유하신 재료(%s)와 일치율 %s%%로 추천하는 레시피입니다.", haveText, recipe.get("matchRate"));
+            }
+            recipe.put("recommendReason", reason);
+        }
+    }	
+	
+	
+	private String extractFirstJsonArray(String text) {
+        if (text == null) return null;
+
+        int start = text.indexOf('[');
+        if (start == -1) return null;
+
+        int depth = 0;
+        boolean inString = false;
+        boolean escaped = false;
+
+        for (int i = start; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (escaped) {
+                escaped = false;
+                continue;
+            }
+            if (c == '\\') {
+                escaped = true;
+                continue;
+            }
+            if (c == '"') {
+                inString = !inString;
+                continue;
+            }
+            if (!inString) {
+                if (c == '[') depth++;
+                else if (c == ']') {
+                    depth--;
+                    if (depth == 0) {
+                        return text.substring(start, i + 1);
+                    }
+                }
+            }
+        }
+        return null;
+    }
 }
