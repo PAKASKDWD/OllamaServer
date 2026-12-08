@@ -8,7 +8,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
-import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 import org.springframework.ai.chat.client.ChatClient;
@@ -29,7 +28,7 @@ import tools.jackson.databind.ObjectMapper;
     - 텍스트를 숫자 벡터로 변환
       [0.12, -0.35, 0.87, 0.21, ...]
     - EmbeddingModel 자체가 유사도 계산까지 수행하는 것은 아니며, 
-      일반적으로 벡터를 생성한 후 별도의 계산이나 벡터 데이터베이스 검색을 통해 유사도를 구      
+      일반적으로 벡터를 생성한 후 별도의 계산이나 벡터 데이터베이스 검색을 통해 유사도를 구축      
 */
 
 
@@ -45,29 +44,6 @@ public class RecipeServiceImpl implements RecipeService {
 	private final ChatClient.Builder chatClientBuilder;
 	private final ObjectMapper objectMapper;
 
-	// 검색 설정 (평가 CSV에 함께 기록하기 위해 상수로 공개)
-	public static final int SEARCH_TOP_K = 10;
-	public static final double SIMILARITY_THRESHOLD = 0.3;
-
-	//RecipeServiceImpl.java 내부에 추가
-	public record EvalSnapshot(
-	     String searchQuery,
-	     List<Document> retrievedDocs,
-	     List<Map<String, Object>> topRecipes,
-	     Map<String, String> recipeContexts,
-	     long searchMs,
-	     long llmMs,
-	     long totalMs,
-	     String status,        // OK / NO_RESULT / ERROR
-	     int fallbackCount,    // LLM 추천 이유 생성 실패로 폴백 문구가 쓰인 레시피 수
-	     String errorMessage   // status 가 ERROR 일 때만 값이 있음 (그 외 빈 문자열)
-	) {
-	    public static final String STATUS_OK = "OK";
-	    public static final String STATUS_NO_RESULT = "NO_RESULT";
-	    public static final String STATUS_ERROR = "ERROR";
-	}
-	
-	/*
 	@Override
 	public List<Map<String, Object>> recommendRecipes(List<String> ingredients, String question) {
 		
@@ -115,8 +91,15 @@ public class RecipeServiceImpl implements RecipeService {
 			for(Document doc : docs) {
 				Map<String, Object> meta = doc.getMetadata();
 				
+				
+				// PGVector가 질문과 어울리는 레시피를 잘 찾아왔는지(title),
+			    // 그리고 DB에 저장된 재료명 형태가 사용자 입력("돼지고기", "김치", "두부")과 어떻게 다른지(ingredients) 눈으로 확인한다.
+			    log.info("[검색결과 확인] score={}, title={}, ingredients={}",
+			            doc.getScore(), meta.get("title"), meta.get("ingredients"));
+				
 				// metadata.ingredients 는 반환형이 ? 임 아무거나 들어올 수 있음
 				// List<String> 형변환 해야 한다.
+				
 				Object rawIngredients = meta.get("ingredients");
 				List<String> requiredIngredients = (rawIngredients instanceof List<?> list)
 						? list.stream().map(String::valueOf).collect(Collectors.toList())
@@ -144,7 +127,13 @@ public class RecipeServiceImpl implements RecipeService {
                 recipeMap.put("haveIngredients", haveIngredients);
                 recipeMap.put("missingIngredients", missingIngredients);
                 recipeMap.put("matchRate", matchRate);
-                recipeMap.put("_content", doc.getText());
+                recipeMap.put("content", doc.getText());
+                recipeMap.put("cookTime", meta.get("cookTime"));
+                recipeMap.put("difficulty", meta.get("difficulty"));
+                
+                if (meta.get("categories") instanceof List<?> cats && !cats.isEmpty()) {
+                    recipeMap.put("situationCa", cats.get(0));
+                }
                 
                 results.add(recipeMap);
 			}
@@ -165,7 +154,6 @@ public class RecipeServiceImpl implements RecipeService {
 			// Collections.emptyList()는 데이터가 하나도 없는 빈 List를 반환하는 정적(static) 메서드
 		}
 	}
-	*/
 	
 	/**
 	 * 리스트에 있는 여러 개의 재료를 공백을 기준으로 나눔, 데이터 정제과정
@@ -207,146 +195,6 @@ public class RecipeServiceImpl implements RecipeService {
 	    return cleaned;
 	}
 	
-	// float[] -> pgvector 문자열로 변환
-	// pgVector에서는 다음 형태를 사용 : [0.1,0.2,0.3,...]
-	private String convertVectorToString(float[] vector) {
-        String embedding = Arrays.stream(toDoubleArray(vector))  // float[]를 double[]로 변환한 후, 배열을 Stream으로 변환합니다.
-        		.mapToObj(Double::toString)  // DoubleStream의 요소를 String으로 변환하려면 mapToObj()를 사용해야 합니다. 각 숫자를 문자열로 변환
-        	//  또는
-        	//	.mapToObj(d -> Double.toString(d))  // DoubleStream의 요소를 String으로 변환하려면 mapToObj()를 사용해야 합니다. 각 숫자를 문자열로 변환 
-        		.collect(Collectors.joining(",", "[", "]")); // Stream에 있는 여러 문자열을 쉼표(,)로 연결하고, 전체 문자열의 앞에는 [를, 뒤에는 ]를 붙여 하나의 문자열로 만든다.   
-        				// 첫 번째 ",": 각 값 사이에 넣을 구분자
-        				// 두 번째 "[": 문자열의 시작 부분
-        				// 세 번째 "]": 문자열의 끝 부분
-        
-        return embedding;
-	}	
-
-	private double[] toDoubleArray(float[] vector) {
-		double[] result = new double[vector.length];
-
-		for (int i = 0; i < vector.length; i++) {
-			result[i] = vector[i];
-		}
-
-		return result;
-	}
-	
-	
-	// 레시피의 재료 정보에서 섹션 제목, 괄호 안의 설명, 수량 및 단위를 제거하고 재료명만 추출하여 List<String>으로 반환하는 메서드
-	/*
-	   >> 변환 전: 재료 원본 문자열 <<
-		  [주재료]
-		  소고기 200g, 양파 1개, 감자 2개
-		  [양념장]
-		  간장 2큰술, 설탕 1작은술, 소금 약간 
-
-       >> 변환 후: 재료명 목록 <<
-		  소고기 
-		  양파 
-		  감자
-		  간장
-		  설탕
-		  소금
-		
-		  최종 반환 자료형은 List<String>입니다.
-	 */
-	private List<String> parseIngredients(String parts) {
-		
-		if (parts == null || parts.trim().isEmpty()) {
-			return Collections.emptyList();
-		}
-		
-		// 일반 괄호 ()와 전각 괄호 （） 안의 내용을 제거하기 위한 정규표현식 패턴을 정의
-	    final Pattern PARENTHESES = Pattern.compile("\\([^)]*\\)|（[^）]*）");
-	    // Pattern.compile()은 정규표현식을 컴파일하여 Pattern 객체를 생성하는 메서드입니다.
-	    
-
-	    // 재료명 뒤에 붙은 숫자와 단위를 찾아 그 이후의 내용까지 제거하기 위한 정규표현식 패턴을 정의
-	    final Pattern QUANTITY = Pattern.compile(
-			"\\s*\\d+(?:\\.\\d+)?(?:\\s*/\\s*\\d+)?"
-			+ "[½¼¾⅓⅔⅛⅜⅝⅞]?"
-			+ "\\s*(?:kg|mg|ml|g|l|개|모|컵|큰술|작은술|"
-			+ "줄기|줄|쪽|장|통|cm|mm|스푼|줌|꼬집|알|"
-			+ "마리|팩|봉|캔|토막|근|포기|뿌리|대|T|t|Ts)"
-			+ ".*$",
-			Pattern.CASE_INSENSITIVE
-		);
-
-	   // 약간, 적당량 등 숫자가 아닌 말로 표현한 수량을 제거하기 위한 정규표현식 패턴을 정의
-	   final Pattern AMOUNT_WORDS = Pattern.compile("(약간|적당량|적당히|조금|취향껏)$");		
-		
-	   // [주재료], [양념장] 같은 섹션 제목 제거
-	   String text = parts.replaceAll("\\[[^\\]]*\\]", "\n");
-
-	   // 일반 괄호 ()와 전각 괄호 （） 안의 내용을 제거하기 위한 패턴에 일치하는 부분을 모두 빈 문자열로 변경합니다.
-	   // 괄호 내용 제거. 예를 들면 소고기(불고기용) 200g → 소고기 200g 을 되어짐
-	   text = PARENTHESES.matcher(text).replaceAll("");
-       
-	   String[] items = text.split("[,\\n\\r]+");
-	   // 쉼표와 줄바꿈으로 문자열 분리
-	   /*
-	      예를 들어 다음 문자열이 있다면, 
-	      
-	      소고기 200g, 양파 1개
-          감자 2개
-          
-          다음과 같은 배열로 분리됩니다.
-          
-		  String[] items = {"소고기 200g", " 양파 1개", "감자 2개"};
-	    */	   
-	
-	   Set<String> result = new LinkedHashSet<>();
-	   // LinkedHashSet 생성
-	   /*
-	      LinkedHashSet은 다음 두 가지 특징이 있습니다.
-          - 중복 데이터를 저장하지 않습니다.
-          - 데이터가 처음 추가된 순서를 유지합니다.
-          
-          예를 들어 다음과 같습니다.
-          
-          result.add("소고기");
-          result.add("양파");
-          result.add("소고기");
-
-          System.out.println(result);
-          [소고기, 양파]
-          중복된 "소고기"는 한 번만 저장됩니다.
-	   */
-	   
-	   for (String item : items) {
-		   String name = item.trim();
-
-		   // 건포도 5알, 호두 1/2알, 두유 50g 등의 수량 제거
-		   name = QUANTITY.matcher(name).replaceFirst("");
-		   /* 숫자와 단위를 제거합니다.
-		      예를 들어 "소고기 200g" 은 "소고기"로 변환됩니다.
-		      예를 들어 "건포도 5알" 은 "건포도"로 변환됩니다.
-		      예를 들어 "호두 1/2알" 은 "호두"로 변환됩니다.
-		      
-		      replaceFirst("")는 정규표현식에 일치하는 첫 번째 부분만 빈 문자열로 변경합니다. 
-		      현재 QUANTITY 패턴은 .*$로 문자열 끝까지 포함하므로, 수량 표현 뒤에 설명이 있으면 그 설명도 함께 제거됩니다.
-           */
-		   
-		   
-		   // 말로 수량을 나타내는 단어를 제거합니다.
-		   // 예를 들어 "소금 약간" 은 "소금 "으로 변환됩니다.
-		   // 예를 들어 "설탕 조금" 은 "설탕 "으로 변환됩니다.
-		   name = AMOUNT_WORDS.matcher(name).replaceFirst("");
-		   name = name.trim(); // trim()을 다시 적용하고
-
-		   if (!name.isEmpty()) { // 빈 문자열이 아니라면 Set에 저장합니다.
-			   result.add(name);
-		   }
-	   }
-
-	   return new ArrayList<>(result); // Set을 List로 변환하여 반환
-	   /*
-	      result는 LinkedHashSet<String>이고 메서드의 반환 자료형은 List<String>입니다.
-          따라서 new ArrayList<>(result)를 이용해 Set의 요소들을 List로 변환합니다.
-          이때 중복이 제거된 상태와 입력 순서가 유지됩니다. 
-	    */
-	}
 	
 	
 	/**
@@ -571,92 +419,55 @@ public class RecipeServiceImpl implements RecipeService {
     }
 	
 	
-	
-	
-	// ===================== 평가 파이프라인 용 메서드
-	
-	@Override
-	public List<Map<String, Object>> recommendRecipes(List<String> ingredients, String question) {
-	    return recommendWithEval(ingredients, question).topRecipes();
-	}
-
-	public EvalSnapshot recommendWithEval(List<String> ingredients, String question) {
-	    long totalStart = System.currentTimeMillis();
-	    try {
-	        String textIngredients = convertIngredients(ingredients);
-	        String textQuestion = cleanQuestionForEmbedding(question);
-	        String searchQuery = textQuestion.isEmpty()
-	                ? "재료: " + textIngredients
-	                : textQuestion + "\n재료: " + textIngredients;
-
-	        long searchStart = System.currentTimeMillis();
-	        List<Document> docs = vectorStore.similaritySearch(
-	                SearchRequest.builder()
-	                        .query(searchQuery)
-	                        .topK(SEARCH_TOP_K)
-	                        .similarityThreshold(SIMILARITY_THRESHOLD)
-	                        .build()
-	        );
-	        long searchMs = System.currentTimeMillis() - searchStart;
-
-	        if (docs == null || docs.isEmpty()) {
-	            return new EvalSnapshot(searchQuery, Collections.emptyList(), Collections.emptyList(),
-	                    Collections.emptyMap(), searchMs, 0L, System.currentTimeMillis() - totalStart,
-	                    EvalSnapshot.STATUS_NO_RESULT, 0, "");
-	        }
-
-	        Set<String> ownedIngredients = normalizeOwnedIngredients(ingredients);
-	        List<Map<String, Object>> results = new ArrayList<>();
-	        Map<String, String> contextMap = new java.util.HashMap<>();
-
-	        for (Document doc : docs) {
-	            Map<String, Object> meta = doc.getMetadata();
-	            Object rawIngredients = meta.get("ingredients");
-	            List<String> requiredIngredients = (rawIngredients instanceof List<?> list)
-	                    ? list.stream().map(String::valueOf).collect(Collectors.toList())
-	                    : Collections.emptyList();
-
-	            List<String> haveIngredients = calculateHaveIngredients(requiredIngredients, ownedIngredients);
-	            List<String> missingIngredients = calculateMissingIngredients(requiredIngredients, ownedIngredients);
-	            int matchRate = calculateMatchRate(requiredIngredients, haveIngredients);
-
-	            String typeCa = "";
-	            String recipeCa = "";
-	            if (meta.get("categories") instanceof List<?> cats) {
-	                if (cats.size() > 1 && cats.get(1) != null) typeCa = String.valueOf(cats.get(1));
-	                if (cats.size() > 3 && cats.get(3) != null) recipeCa = String.valueOf(cats.get(3));
-	            }
-
-	            Map<String, Object> recipeMap = new java.util.HashMap<>();
-	            recipeMap.put("rcp_seq", meta.get("recipeId"));
-	            recipeMap.put("rcp_nm", meta.get("title"));
-	            recipeMap.put("rcp_pat2", typeCa);
-	            recipeMap.put("rcp_way2", recipeCa);
-	            recipeMap.put("att_file_no_main", meta.get("imageFile"));
-	            recipeMap.put("haveIngredients", haveIngredients);
-	            recipeMap.put("missingIngredients", missingIngredients);
-	            recipeMap.put("matchRate", matchRate);
-	            recipeMap.put("_content", doc.getText());
-
-	            contextMap.put(String.valueOf(meta.get("recipeId")), doc.getText());
-	            results.add(recipeMap);
-	        }
-
-	        results.sort((a, b) -> Integer.compare((int) b.get("matchRate"), (int) a.get("matchRate")));
-	        List<Map<String, Object>> topRecipes = results.stream().limit(5).collect(Collectors.toList());
-
-	        long llmStart = System.currentTimeMillis();
-	        int fallbackCount = attachRecommendReasons(topRecipes, textQuestion);
-	        long llmMs = System.currentTimeMillis() - llmStart;
-
-	        return new EvalSnapshot(searchQuery, docs, topRecipes, contextMap,
-	                searchMs, llmMs, System.currentTimeMillis() - totalStart,
-	                EvalSnapshot.STATUS_OK, fallbackCount, "");
-	    } catch (Exception e) {
-	        log.error("recommendWithEval 실패", e);
-	        return new EvalSnapshot("", Collections.emptyList(), Collections.emptyList(),
-	                Collections.emptyMap(), 0L, 0L, System.currentTimeMillis() - totalStart,
-	                EvalSnapshot.STATUS_ERROR, 0, e.getClass().getSimpleName() + ": " + e.getMessage());
+	/**
+	 * [왜 이렇게 구현했나?]
+	 * DB 재료명에는 "다진마늘", "부침용 두부", "소고기(불고기용)"처럼 수식어나 괄호가 붙어 있는 경우가 많아
+	 * 단순 Set.contains()만 쓰면 실제 가진 재료도 부족 재료로 빠진다.
+	 *
+	 * [어떻게 동작하나?]
+	 * 1. 비교 전 괄호 안 내용("소고기(불고기용)" -> "소고기")과 공백을 제거한다.
+	 * 2. 정확히 같은 이름이면 바로 매칭(true)한다.
+	 * 3. 이름이 다르면 보유 재료가 2글자 이상일 때만 끝부분 일치(endsWith)를 허용한다.
+	 *    (1글자 재료 "무"가 "열무"에 잘못 매칭되는 함정을 막기 위함)
+	 *
+	 * [우리가 원하는 바]
+	 * "다진마늘" <-> "마늘" : 매칭 O
+	 * "파프리카" <-> "파"   : 매칭 X
+	 * "열무"     <-> "무"   : 매칭 X
+	 */
+	private boolean isIngredientMatched(String requiredItem, Set<String> ownedIngredients) {
+	    // 괄호 제거 + 공백 제거 + 소문자 변환
+	    String req = normalizeForMatch(requiredItem);
+	    if (req.isEmpty()) {
+	        return false;
 	    }
+
+	    // 1순위: 완전히 똑같은 재료가 있으면 바로 매칭
+	    if (ownedIngredients.contains(req)) {
+	        return true;
+	    }
+
+	    // 2순위: 보유 재료가 2글자 이상이고, DB 재료명이 그 이름으로 끝나면 매칭
+	    // 예: req="다진마늘", owned="마늘" -> "다진마늘".endsWith("마늘") == true
+	    for (String owned : ownedIngredients) {
+	        if (owned.length() >= 2 && req.endsWith(owned)) {
+	            return true;
+	        }
+	    }
+
+	    return false;
 	}
+
+	// 괄호 내용("소고기(불고기용)" -> "소고기")까지 함께 정리하는 정규화 메서드
+	private String normalizeForMatch(String ingredient) {
+	    if (ingredient == null) {
+	        return "";
+	    }
+	    return ingredient
+	            .replaceAll("\\([^)]*\\)", "") // 괄호와 괄호 안 설명 제거
+	            .replaceAll("\\s+", "")         // 모든 공백 제거
+	            .toLowerCase();
+	}
+	
+
 }
