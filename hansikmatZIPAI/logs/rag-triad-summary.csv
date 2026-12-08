@@ -1,4 +1,0 @@
-﻿runId,timestamp,tag,evalModel,genModel,embeddingModel,numCtx,topK,similarityThreshold,promptVersion,caseCount,avgContextRelevance,avgFaithfulness,avgAnswerRelevance,validCtx,validFaith,validAns,judgeFailTotal,noResultCount,errorCount,fallbackRate,avgMatchRate,avgTotalMs
-"0a3ab6c9","2026-12-07T15:27:53.479480300","smoke","qwen2.5:3b","qwen2.5:3b","bge-m3",8192,10,0.300,"v1",1,,,,0,0,0,3,0,0,1.000,1.750,3312
-"26f0ff14","2026-12-07T15:32:21.320298100","smoke2","qwen2.5:3b","qwen2.5:3b","bge-m3",8192,10,0.300,"v1",1,,,,0,0,0,3,0,0,0.750,1.750,15131
-"e0e6b7d7","2026-12-07T15:37:52.502730400","smoke3","qwen2.5:3b","qwen2.5:3b","bge-m3",8192,10,0.300,"v1",1,0.250,0.000,0.440,1,1,1,0,0,0,0.750,1.750,5715
