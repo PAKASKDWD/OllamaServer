@@ -1,0 +1,58 @@
+[
+  {
+    "caseId": "C01",
+    "type": "요리종류/상황",
+    "ingredients": ["황태", "콩나물", "무"],
+    "question": "시원한 해장국이나 국물 요리 추천해줘",
+    "expectionHint": "국/탕/찌개 분류의 저염 된장으로 맛을 낸 황태해장국 우선"
+  },
+  {
+    "caseId": "C02",
+    "type": "시간/조건",
+    "ingredients": ["양배추", "두부", "양파"],
+    "question": "10분 이내 초간단 요리 추천해줘",
+    "expectionHint": "조리시간 10분이내인 양배추두부찜과 양파케첩소스 우선"
+  },
+  {
+    "caseId": "C03",
+    "type": "재료만",
+    "ingredients": ["두부", "양파", "당근"],
+    "question": "",
+    "expectionHint": "질문 없음: 보유 재료 일치율이 높은 레시피 우선"
+  },
+  {
+    "caseId": "C04",
+    "type": "상황/다이어트",
+    "ingredients": ["실곤약", "오이", "달걀"],
+    "question": "다이어트 한 끼로 가볍게 먹을 요리",
+    "expectionHint": "다이어트/건강식 카테고리의 다이어트국수 우선"
+  },
+  {
+    "caseId": "C05",
+    "type": "상황/자취",
+    "ingredients": ["소고기", "묵은지", "달걀"],
+    "question": "혼밥 자취생 저녁 반찬 추천해줘",
+    "expectionHint": "혼밥/자취요리 카테고리의 묵은지비프롤 등 반찬류 우선"
+  },
+  {
+    "caseId": "C06",
+    "type": "재료만",
+    "ingredients": ["돼지갈비", "마늘", "대파"],
+    "question": "",
+    "expectionHint": "질문 없음: 보유 재료 일치율이 높은 돼지갈비 볶음 우선"
+  },
+  {
+    "caseId": "C07",
+    "type": "주재료/면",
+    "ingredients": ["바지락살", "칼국수면", "대파"],
+    "question": "해산물 들어간 면 요리 추천해줘",
+    "expectionHint": "바지락 볶음면 등 해산물과 면이 들어간 요리 우선"
+  },
+  {
+    "caseId": "C08",
+    "type": "상황/간식",
+    "ingredients": ["팥", "식혜", "찹쌀가루"],
+    "question": "손님 초대할 때 내놓을 시원한 간식",
+    "expectionHint": "안주/야식/간식 카테고리의 식혜 팥빙수 우선"
+  }
+]
