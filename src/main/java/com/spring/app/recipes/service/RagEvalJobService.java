@@ -88,29 +88,24 @@ public class RagEvalJobService {
 		
 		// [왜 try-catch로 감싸나?]
         // writeCsvFile이 IOException을 던질 수 있으므로, 저장 실패 시 원인을 명확히 로그로 남기기 위함이다.
-        Map<String, String> csvFiles = new LinkedHashMap<>();
-        try {
-            Path summaryPath = ragEvalCsvWriter.writeSummaryCsv(tag, caseResults);
-            Path detailPath  = ragEvalCsvWriter.writeDetailCsv(tag, caseResults);
-            Path itemsPath   = ragEvalCsvWriter.writeItemsCsv(tag, caseResults);
+		String excelFilePath;
+		
+		try {
+			Path excelPath = ragEvalCsvWriter.writeExcel(tag, caseResults);
+            excelFilePath = excelPath.toAbsolutePath().toString();
 
-            csvFiles.put("summary", summaryPath.toAbsolutePath().toString());
-            csvFiles.put("detail",  detailPath.toAbsolutePath().toString());
-            csvFiles.put("items",   itemsPath.toAbsolutePath().toString());
-
-            log.info("[CSV 저장 완료] summary={}, detail={}, items={}",
-                    summaryPath, detailPath, itemsPath);
+            log.info("[엑셀 저장 완료] path={}", excelFilePath);
         } catch (Exception e) {
-            log.error("CSV 저장 실패", e);
-            throw new RuntimeException("CSV 저장 실패: " + e.getMessage(), e);
+            log.error("엑셀 저장 실패", e);
+            throw new RuntimeException("엑셀 저장 실패: " + e.getMessage(), e);
         }
 		
-		
 		Map<String, Object> summary = new LinkedHashMap<>();
-		summary.put("tag", tag);
-		summary.put("totalCases", cases.size());
-		summary.put("results", caseResults);
-		
+        summary.put("tag", tag);
+        summary.put("totalCases", cases.size());
+        summary.put("excelFile", excelFilePath); // API 응답에서도 생성된 .xlsx 경로 바로 확인
+        summary.put("results", caseResults);
+        
 		return summary;
 	}
 	
