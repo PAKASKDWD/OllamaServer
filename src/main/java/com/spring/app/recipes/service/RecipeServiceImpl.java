@@ -101,9 +101,16 @@ public class RecipeServiceImpl implements RecipeService {
 				// List<String> 형변환 해야 한다.
 				
 				Object rawIngredients = meta.get("ingredients");
+				
+				// 튜닝 1
 				List<String> requiredIngredients = (rawIngredients instanceof List<?> list)
-						? list.stream().map(String::valueOf).collect(Collectors.toList())
-								: Collections.emptyList();
+				        ? list.stream()
+				                .map(String::valueOf)
+				                .map(String::trim)
+				                .filter(s -> !s.isEmpty())
+				                .distinct() // 같은 레시피 안에 "양파"가 2번 들어있을 때 중복 카운트 방지
+				                .collect(Collectors.toList())
+				        : Collections.emptyList();
 				
 				List<String> haveIngredients = calculateHaveIngredients(requiredIngredients, ownedIngredients);
 				List<String> missingIngredients = calculateMissingIngredients(requiredIngredients, ownedIngredients);
@@ -139,10 +146,16 @@ public class RecipeServiceImpl implements RecipeService {
 			}
 			
 			// 재료 일치율 높은 순으로 재정렬 (동점이면 벡터 유사도 순 유지) 후 상위 5건 반환
+			// 단 0%인 레시피는 제외함 최대 5개 반환
+			// 튜닝 2
 			results.sort((a, b) -> Integer.compare((int) b.get("matchRate"), (int) a.get("matchRate")));
-            List<Map<String, Object>> topRecipes = results.stream().limit(5).collect(Collectors.toList());
-						
-         //  ChatClient(qwen2.5:3b)로 추천 이유 일괄 생성
+            List<Map<String, Object>> topRecipes = results.stream()
+									                      .filter(r -> (int) r.get("matchRate") > 0)
+									                      .sorted((a, b) -> Integer.compare((int) b.get("matchRate"), (int) a.get("matchRate")))
+									                      .limit(5)
+									                      .collect(Collectors.toList());
+         
+            //  ChatClient(qwen2.5:3b)로 추천 이유 일괄 생성
             attachRecommendReasons(topRecipes, textQuestion);
 
             return topRecipes;
@@ -258,8 +271,8 @@ public class RecipeServiceImpl implements RecipeService {
 	private List<String> calculateHaveIngredients(List<String> requiredIngredients,	Set<String> ownedIngredients) {
 
 		return requiredIngredients.stream()
-				.filter(item -> ownedIngredients.contains(normalize(item)))
-				.collect(Collectors.toList());
+	            .filter(item -> isIngredientMatched(item, ownedIngredients))
+	            .collect(Collectors.toList());
 		/*
 		     String의 contains()와 Set의 contains()는 동작 방식이 다르다.
 		     
@@ -285,8 +298,8 @@ public class RecipeServiceImpl implements RecipeService {
 	private List<String> calculateMissingIngredients(List<String> requiredIngredients, Set<String> ownedIngredients) {
 
 		return requiredIngredients.stream()
-                .filter(item -> !ownedIngredients.contains(normalize(item)))
-                .collect(Collectors.toList());
+	            .filter(item -> !isIngredientMatched(item, ownedIngredients))
+	            .collect(Collectors.toList());
 	}
 
 	// 재료 일치율 계산 (0~100 정수 백분율)

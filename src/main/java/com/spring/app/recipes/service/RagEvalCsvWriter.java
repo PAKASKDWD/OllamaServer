@@ -106,7 +106,8 @@ public class RagEvalCsvWriter {
 	 */
 	private CellStyle createBodyStyle(XSSFWorkbook workbook) {
 	    CellStyle style = workbook.createCellStyle();
-	    style.setVerticalAlignment(VerticalAlignment.TOP);
+	    style.setAlignment(HorizontalAlignment.CENTER);       // 가로(왼쪽/오른쪽) 가운데
+	    style.setVerticalAlignment(VerticalAlignment.CENTER); // 세로(위/아래) 가운데
 	    style.setWrapText(true);
 	    applyThinBorders(style);
 	    return style;
@@ -204,13 +205,14 @@ public class RagEvalCsvWriter {
         	int recipeCount = ((Number) r.getOrDefault("recipeCount", 0)).intValue();
             double relevance = ((Number) r.getOrDefault("answerRelevance", Double.NaN)).doubleValue();
             long elapsedMs = ((Number) r.getOrDefault("elapsedMs", 0L)).longValue();
+            double avgMatch = ((Number) r.getOrDefault("avgMatchRate", 0.0)).doubleValue();
             
             setTextCell(row, 0, r.get("caseId"), bodyStyle);
             setTextCell(row, 1, r.get("type"), bodyStyle);
             setTextCell(row, 2, r.get("question"), bodyStyle);
             setTextCell(row, 3, ingredientsText, bodyStyle);
             setNumberCell(row, 4, recipeCount, bodyStyle);
-            setTextCell(row, 5, r.get("caseId"), bodyStyle);
+            setNumberCell(row, 5, Math.round(avgMatch * 100.0) / 100.0, bodyStyle);
             
          // NaN(평가 실패)이면 문자열 "NaN"으로, 정상 점수면 소수 둘째 자리 숫자로 기록
             if (Double.isNaN(relevance)) {
