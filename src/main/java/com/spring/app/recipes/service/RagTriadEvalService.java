@@ -176,7 +176,7 @@ public class RagTriadEvalService {
         Map<String, Object> response = restClientBuilder.build()
                 .post()
                 .uri(url)
-                .header("x-goog-api-key", geminiApiKey)
+                .header("x-goog-api-key", geminiApiKey.trim())
                 .header("Content-Type", "application/json")
                 .body(requestBody)
                 .retrieve()
