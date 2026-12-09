@@ -382,27 +382,48 @@ public class RecipeServiceImpl implements RecipeService {
     }
 	
 	
+	// 추천 이유 생성
+	// 예전: 일치율 n% 같은 숫자보다 내 질문/재료에 왜 이요리가 맞는지 근거가 중요함
+	
+	// 질문 유무에 따라 작성 기준을 다르게 지시 
 	private int attachRecommendReasons(List<Map<String, Object>> recipes, String question) {
         if (recipes.isEmpty()) {
             return 0;
         }
+        
+        boolean hasQuestion = question != null && !question.isBlank();
 
         // 프롬프트용 레시피 요약 블록 조립
         StringBuilder contextBuilder = new StringBuilder();
         for (Map<String, Object> recipe : recipes) {
+        	String rawContent = recipe.get("content") == null ? "" : String.valueOf(recipe.get("content")).replace("\n", " / ");
+            String shortContent = rawContent.length() > 120 ? rawContent.substring(0, 120) + "..." : rawContent;
+            
+            
             contextBuilder.append("- recipeId: ").append(recipe.get("rcp_seq"))
-                    .append(" | 제목: ").append(recipe.get("rcp_nm"))
-                    .append(" | 일치율: ").append(recipe.get("matchRate")).append("%")
-                    .append(" | 보유재료: ").append(recipe.get("haveIngredients"))
-                    .append(" | 부족재료: ").append(recipe.get("missingIngredients"))
-                    .append("\n  정보: ").append(String.valueOf(recipe.get("_content")).replace("\n", " / "))
-                    .append("\n");
+			              .append(" | 제목: ").append(recipe.get("rcp_nm"))
+			              .append(" | 상황: ").append(recipe.get("situationCa"))
+			              .append(" | 분류: ").append(recipe.get("rcp_pat2"))
+			              .append(" | 조리시간: ").append(recipe.get("cookTime"))
+			              .append(" | 난이도: ").append(recipe.get("difficulty"))
+			              .append(" | 보유재료: ").append(recipe.get("haveIngredients"))
+			              .append(" | 부족재료: ").append(recipe.get("missingIngredients"))
+			              .append("\n  요약: ").append(shortContent)
+			              .append("\n");
         }
 
+     // 질문 유무에 따라 추천 이유 작성 초점을 분리
+        String focusRule = hasQuestion
+                ? "사용자의 질문 조건(원하는 요리 종류, 조리시간, 상황 등)에 이 레시피가 왜 잘 맞는지와 보유 재료 활용을 중심으로 작성해."
+                : "보유 재료가 이 요리의 주재료/양념으로 어떻게 쓰이는지와 조리시간·난이도·부족 재료 부담이 어떤지 중심으로 작성해.";
+        
+        
         String userPrompt = String.format("""
                 너는 한식맛ZIP AI 요리 도우미야.
-                반드시 아래 제공된 레시피 정보와 보유/부족 재료 목록에만 근거해서 각 레시피의 추천 이유를 1~2문장(60자 내외)으로 작성해.
-                제공되지 않은 재료, 조리 순서, 효능은 절대 지어내지 마.
+                반드시 아래 제공된 레시피 정보에만 근거해서 각 레시피의 추천 이유를 1~2문장(60자 내외)으로 작성해.
+                %s
+                일치율(%%) 숫자는 문장에 쓰지 말고, 제공되지 않은 재료나 조리 순서는 절대 지어내지 마.
+                아래 %d개 레시피 모두에 대해 하나도 빠짐없이 응답해.
 
                 [사용자 질문]: %s
                 [추천 후보 레시피]:
@@ -411,9 +432,13 @@ public class RecipeServiceImpl implements RecipeService {
                 - 반드시 아래 JSON 배열 형식으로만 응답하고 다른 설명은 절대 붙이지 마.
                 [{"recipeId": 1, "recommendReason": "..."}]
                 """,
-                question.isEmpty() ? "보유 재료로 만들 수 있는 요리 추천" : question,
+                focusRule,
+                recipes.size(),
+                hasQuestion ? question : "질문 없음 (보유 재료 기반 추천)",
                 contextBuilder.toString()
         );
+        
+        
 
         Map<String, String> reasonMap = new java.util.HashMap<>();
         try {
@@ -443,10 +468,9 @@ public class RecipeServiceImpl implements RecipeService {
             log.warn("추천 이유 LLM 생성/파싱 실패 (기본 문구로 대체) : {}", e.getMessage());
         }
 
-        // 각 레시피에 추천 이유 주입 (실패 시 Fallback 문구) + 임시 _content 제거
+     // 각 레시피에 추천 이유 주입 (누락 시 메타데이터 기반 자연어 폴백)
         int fallbackCount = 0;
         for (Map<String, Object> recipe : recipes) {
-            recipe.remove("_content");
             String id = String.valueOf(recipe.get("rcp_seq"));
             String reason = reasonMap.get(id);
 
@@ -455,7 +479,12 @@ public class RecipeServiceImpl implements RecipeService {
                 @SuppressWarnings("unchecked")
                 List<String> have = (List<String>) recipe.get("haveIngredients");
                 String haveText = (have == null || have.isEmpty()) ? "선택한 재료" : String.join(", ", have);
-                reason = String.format("보유하신 재료(%s)와 일치율 %s%%로 추천하는 레시피입니다.", haveText, recipe.get("matchRate"));
+                String cookTime = recipe.get("cookTime") == null ? "간단하게" : String.valueOf(recipe.get("cookTime"));
+                String category = recipe.get("rcp_pat2") == null ? "한식" : String.valueOf(recipe.get("rcp_pat2"));
+
+                reason = hasQuestion
+                        ? String.format("보유하신 %s를 활용해 %s 안에 완성할 수 있는 %s 요리입니다.", haveText, cookTime, category)
+                        : String.format("보유하신 %s로 %s 안에 부담 없이 만들기 좋은 %s 요리입니다.", haveText, cookTime, category);
             }
             recipe.put("recommendReason", reason);
         }
