@@ -8,6 +8,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 import org.springframework.ai.chat.client.ChatClient;
@@ -137,6 +139,7 @@ public class RecipeServiceImpl implements RecipeService {
                 recipeMap.put("content", doc.getText());
                 recipeMap.put("cookTime", meta.get("cookTime"));
                 recipeMap.put("difficulty", meta.get("difficulty"));
+                recipeMap.put("vectorScore", doc.getScore() != null ? doc.getScore() : 0.0); // 질문 유사도 점수 보관
                 
                 if (meta.get("categories") instanceof List<?> cats && !cats.isEmpty()) {
                     recipeMap.put("situationCa", cats.get(0));
@@ -145,13 +148,22 @@ public class RecipeServiceImpl implements RecipeService {
                 results.add(recipeMap);
 			}
 			
+			// 질문에 "10분 이내", "1시간" 같은 시간 조건이 있으면 최대 허용 분(minute) 추출 (없으면 null)
+			Integer maxMinutes = parseMinutes(textQuestion);
+			
 			// 재료 일치율 높은 순으로 재정렬 (동점이면 벡터 유사도 순 유지) 후 상위 5건 반환
 			// 단 0%인 레시피는 제외함 최대 5개 반환
 			// 튜닝 2
+			
+			// 튜닝 3
+			// 재료 일치율 0%는 제외하고, 질문 유무/조건을 반영한 종합 점수로 정렬 후 최대 5건 반환
 			results.sort((a, b) -> Integer.compare((int) b.get("matchRate"), (int) a.get("matchRate")));
             List<Map<String, Object>> topRecipes = results.stream()
 									                      .filter(r -> (int) r.get("matchRate") > 0)
-									                      .sorted((a, b) -> Integer.compare((int) b.get("matchRate"), (int) a.get("matchRate")))
+									                      .sorted((a, b) -> Double.compare(
+									                              calculateSortScore(b, textQuestion, maxMinutes),
+									                              calculateSortScore(a, textQuestion, maxMinutes)
+									                      ))
 									                      .limit(5)
 									                      .collect(Collectors.toList());
          
@@ -167,6 +179,63 @@ public class RecipeServiceImpl implements RecipeService {
 			// Collections.emptyList()는 데이터가 하나도 없는 빈 List를 반환하는 정적(static) 메서드
 		}
 	}
+	
+	/**
+	 * [정렬 점수 계산]
+	 * 왜: 질문이 없을 때는 재료 일치율이 최우선이지만, 질문이 있을 때는 질문 의도(유사도·조리시간)가
+	 *     단순 재료 일치율보다 밀리지 않도록 함께 반영해야 합니다.
+	 * 어떻게:
+	 *   1) 질문이 비어 있으면: matchRate 최우선 (동점이면 vectorScore 높은 순)
+	 *   2) 질문이 있으면: vectorScore(60%) + matchRate(40%)로 합산하고,
+	 *      질문에 시간 제한(예: 10분 이내)이 있는데 그 안에 조리 가능하면 +100점 가산
+	 * 기대 결과: "10분 이내" 질문에는 10분이내 요리가 1등으로 올라오고, 재료만 넣었을 땐 일치율 순 유지
+	 */
+	private double calculateSortScore(Map<String, Object> recipe, String textQuestion, Integer maxMinutes) {
+	    int matchRate = ((Number) recipe.getOrDefault("matchRate", 0)).intValue();
+	    double vectorScore = ((Number) recipe.getOrDefault("vectorScore", 0.0)).doubleValue();
+
+	    // 질문이 없으면 재료 일치율 우선 (동점 시 벡터 유사도 순)
+	    if (textQuestion == null || textQuestion.isBlank()) {
+	        return matchRate * 100.0 + vectorScore;
+	    }
+
+	    // 질문이 있으면 벡터 유사도(질문 의도)와 재료 일치율을 함께 반영
+	    double score = (vectorScore * 100.0) * 0.6 + matchRate * 0.4;
+
+	    // 질문에 시간 제한("10분 이내" 등)이 있을 때, 조리시간이 그 이하인 레시피에 우선순위 부여
+	    if (maxMinutes != null) {
+	        Integer cookMin = parseMinutes(recipe.get("cookTime"));
+	        if (cookMin != null && cookMin <= maxMinutes) {
+	            score += 100.0;
+	        }
+	    }
+
+	    return score;
+	}
+
+	/**
+	 * [조리시간/질문 시간 추출 도우미]
+	 * 왜: "10분 이내 초간단 요리"나 DB의 "10분이내", "1시간이내" 문자열을 숫자(분)로 비교하기 위함입니다.
+	 */
+	private Integer parseMinutes(Object textObj) {
+	    if (textObj == null) {
+	        return null;
+	    }
+	    String text = String.valueOf(textObj);
+
+	    Matcher hourMatcher = Pattern.compile("(\\d+)\\s*시간").matcher(text);
+	    if (hourMatcher.find()) {
+	        return Integer.parseInt(hourMatcher.group(1)) * 60;
+	    }
+
+	    Matcher minMatcher = Pattern.compile("(\\d+)\\s*분").matcher(text);
+	    if (minMatcher.find()) {
+	        return Integer.parseInt(minMatcher.group(1));
+	    }
+
+	    return null;
+	}
+	
 	
 	/**
 	 * 리스트에 있는 여러 개의 재료를 공백을 기준으로 나눔, 데이터 정제과정
