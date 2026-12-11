@@ -3,6 +3,8 @@ package com.spring.app.recipes.service;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -64,6 +66,14 @@ public class RecipeServiceImpl implements RecipeService {
 					: textQuestion + "\n재료: " + textIngredients;
 			log.info("[VectorStore 검색 쿼리] {}", searchQuery);
 			
+			
+			
+			
+			long totalStart = System.currentTimeMillis();
+			
+			
+			
+			
 			// 2. PGVector 유사도 검색 실행 (후보 최대 15개 조회)
 			List<Document> docs = vectorStore.similaritySearch(
 					SearchRequest.builder()
@@ -72,6 +82,38 @@ public class RecipeServiceImpl implements RecipeService {
 							.similarityThreshold(0.3)
 							.build()
 			);
+			
+			
+			// why: 질문과 재료를 함께 검색하면 재료 10개에 질문 1단어가 묻히므로, 질문 단독 유사도(qScore)를 별도 측정해 실제 관련성 확인
+			// how: textQuestion이 비어있지 않을 때만 질문 단독으로 vectorStore를 조회해 recipeId별 질문 유사도 맵 생성
+			// what we want: 없는 요리('미역국') vs 있는 요리('해장국') vs 일반 질문의 qScore 분포 비교
+			Map<String, Double> questionScoreMap = new java.util.HashMap<>();
+			if (!textQuestion.isEmpty()) {
+				List<Document> qDocs = vectorStore.similaritySearch(
+						SearchRequest.builder()
+								.query(textQuestion)
+								.topK(15)
+								.similarityThreshold(0.2)
+								.build()
+				);
+				if (qDocs != null) {
+					for (Document qDoc : qDocs) {
+						Object rid = qDoc.getMetadata().get("recipeId");
+						if (rid != null && qDoc.getScore() != null) {
+							questionScoreMap.put(String.valueOf(rid), qDoc.getScore());
+						}
+					}
+				}
+			}
+			
+			
+			
+			long searchEnd = System.currentTimeMillis();
+			
+			
+			
+			
+			
 			
 			// PGVector 가 비어있는 경우
 			if (docs == null || docs.isEmpty()) {
@@ -92,13 +134,19 @@ public class RecipeServiceImpl implements RecipeService {
 			// metadata 꺼내기 + 재료 일치율 계산
 			for(Document doc : docs) {
 				Map<String, Object> meta = doc.getMetadata();
+				String rid = String.valueOf(meta.get("recipeId"));
+			    double qScore = questionScoreMap.getOrDefault(rid, 0.0);
+
+//				// PGVector가 질문과 어울리는 레시피를 잘 찾아왔는지(title),
+//			    // 그리고 DB에 저장된 재료명 형태가 사용자 입력("돼지고기", "김치", "두부")과 어떻게 다른지(ingredients) 눈으로 확인한다.
+//			    log.info("[검색결과 확인] score={}, title={}, ingredients={}",
+//			            doc.getScore(), meta.get("title"), meta.get("ingredients"));
 				
+
+			    log.info("[검색결과 확인] score={}, qScore={}, title={}, ingredients={}",
+			            doc.getScore(), qScore, meta.get("title"), meta.get("ingredients"));
 				
-				// PGVector가 질문과 어울리는 레시피를 잘 찾아왔는지(title),
-			    // 그리고 DB에 저장된 재료명 형태가 사용자 입력("돼지고기", "김치", "두부")과 어떻게 다른지(ingredients) 눈으로 확인한다.
-			    log.info("[검색결과 확인] score={}, title={}, ingredients={}",
-			            doc.getScore(), meta.get("title"), meta.get("ingredients"));
-				
+			    
 				// metadata.ingredients 는 반환형이 ? 임 아무거나 들어올 수 있음
 				// List<String> 형변환 해야 한다.
 				
@@ -140,6 +188,7 @@ public class RecipeServiceImpl implements RecipeService {
                 recipeMap.put("cookTime", meta.get("cookTime"));
                 recipeMap.put("difficulty", meta.get("difficulty"));
                 recipeMap.put("vectorScore", doc.getScore() != null ? doc.getScore() : 0.0); // 질문 유사도 점수 보관
+                recipeMap.put("questionScore", qScore); // 질문 단독 유사도 점수 보관
                 
                 if (meta.get("categories") instanceof List<?> cats && !cats.isEmpty()) {
                     recipeMap.put("situationCa", cats.get(0));
@@ -151,25 +200,80 @@ public class RecipeServiceImpl implements RecipeService {
 			// 질문에 "10분 이내", "1시간" 같은 시간 조건이 있으면 최대 허용 분(minute) 추출 (없으면 null)
 			Integer maxMinutes = parseMinutes(textQuestion);
 			
+
+			
+			// 튜닝 4
+			// 임베딩 모델은 10 20 30 등 숫자가 서로 다른 언어로 구분할 수 있지만
+			// 10 <= 30 이라는 크기 단위 계산은 불가능하다
+			// 그래서 DB나 자바 코드에서 숫자/조건 필터를 먼저 거치고 통과한 문서만 LLM에 넘기는 것이 효과적이다.
+
+			
+			// 1차 필터: 보유 재료 일치율 1% 이상만 남김
+			List<Map<String, Object>> candidates = results.stream()
+					 								      .filter(r -> (int)r.get("matchRate") > 0)
+					 								      .collect(Collectors.toList());
+			// why: '미역국'처럼 DB에 없는 요리나 질문과 무관한 후보가 재료 일치만으로 추천되는 것을 차단
+			// how: 질문이 있을 때만 질문 단독 유사도(questionScore) 0.5 이상인 후보만 남김
+			// what we want: 없는 요리는 LLM 호출 없이 0건 즉시 반환, 있는 요리는 무관한 후보를 미리 줄여 속도 향상
+			if (!textQuestion.isEmpty()) {
+				candidates = candidates.stream()
+						.filter(r -> ((Number) r.getOrDefault("questionScore", 0.0)).doubleValue() >= 0.5)
+						.collect(Collectors.toList());
+			}
+			
+			// 질문에 시간 제한이 있고 조건을 만족하는 요리가 1개 이상이면 시간 초과 요리는 제외
+			if(maxMinutes != null) {
+				List<Map<String, Object>> timeMatched = candidates.stream()
+						.filter(r ->{
+							Integer cookMin = parseMinutes(r.get("cookTime"));
+							return cookMin != null && cookMin <= maxMinutes;
+						})
+						.collect(Collectors.toList());
+				
+				if(!timeMatched.isEmpty()) {
+					candidates = timeMatched;
+				}
+			}
+			
+			
+			List<Map<String, Object>> topRecipes = candidates.stream()
+					.sorted((a, b) -> Double.compare(
+							calculateSortScore(b, textQuestion, maxMinutes),
+			                calculateSortScore(a, textQuestion, maxMinutes)
+			        ))
+					.limit(5)
+					.collect(Collectors.toList());
+			
 			// 재료 일치율 높은 순으로 재정렬 (동점이면 벡터 유사도 순 유지) 후 상위 5건 반환
 			// 단 0%인 레시피는 제외함 최대 5개 반환
 			// 튜닝 2
 			
 			// 튜닝 3
 			// 재료 일치율 0%는 제외하고, 질문 유무/조건을 반영한 종합 점수로 정렬 후 최대 5건 반환
-			results.sort((a, b) -> Integer.compare((int) b.get("matchRate"), (int) a.get("matchRate")));
-            List<Map<String, Object>> topRecipes = results.stream()
-									                      .filter(r -> (int) r.get("matchRate") > 0)
-									                      .sorted((a, b) -> Double.compare(
-									                              calculateSortScore(b, textQuestion, maxMinutes),
-									                              calculateSortScore(a, textQuestion, maxMinutes)
-									                      ))
-									                      .limit(5)
-									                      .collect(Collectors.toList());
-         
+//			results.sort((a, b) -> Integer.compare((int) b.get("matchRate"), (int) a.get("matchRate")));
+//            List<Map<String, Object>> topRecipes = results.stream()
+//									                      .filter(r -> (int) r.get("matchRate") > 0)
+//									                      .sorted((a, b) -> Double.compare(
+//									                              calculateSortScore(b, textQuestion, maxMinutes),
+//									                              calculateSortScore(a, textQuestion, maxMinutes)
+//									                      ))
+//									                      .limit(5)
+//									                      .collect(Collectors.toList());
+			
+			
+			long reasonStart = System.currentTimeMillis();
+			
+
+			
             //  ChatClient(qwen2.5:3b)로 추천 이유 일괄 생성
             attachRecommendReasons(topRecipes, textQuestion);
 
+            
+            long end = System.currentTimeMillis();
+            
+            log.info("[성능측정] 벡터검색={}ms, LLM추천이유={}ms, AI서버합계={}ms, 추천수={}",
+                    (searchEnd - totalStart), (end - reasonStart), (end - totalStart), topRecipes.size());
+            
             return topRecipes;
             
 		} catch (Exception e) {
@@ -407,40 +511,106 @@ public class RecipeServiceImpl implements RecipeService {
 			              .append(" | 조리시간: ").append(recipe.get("cookTime"))
 			              .append(" | 난이도: ").append(recipe.get("difficulty"))
 			              .append(" | 보유재료: ").append(recipe.get("haveIngredients"))
-			              .append(" | 부족재료: ").append(recipe.get("missingIngredients"))
-			              .append("\n  요약: ").append(shortContent)
+//   모델이 이미 받은 제목·분류를 '요약'으로 중복 읽거나, 쓰지도 못할 '부족재료'까지 읽느라 Prefill 시간이 늘어나는 것을 방지
+//			              .append(" | 부족재료: ").append(recipe.get("missingIngredients"))
+//			              .append("\n  요약: ").append(shortContent)
 			              .append("\n");
         }
 
      // 질문 유무에 따라 추천 이유 작성 초점을 분리
-        String focusRule = hasQuestion
-                ? "사용자의 질문 조건(원하는 요리 종류, 조리시간, 상황 등)에 이 레시피가 왜 잘 맞는지와 보유 재료 활용을 중심으로 작성해."
-                : "보유 재료가 이 요리의 주재료/양념으로 어떻게 쓰이는지와 조리시간·난이도·부족 재료 부담이 어떤지 중심으로 작성해.";
+//        String focusRule = hasQuestion
+//                ? "사용자의 질문 조건(원하는 요리 종류, 조리시간, 상황 등)에 이 레시피가 왜 잘 맞는지와 보유 재료 활용을 중심으로 작성해."
+//                : "보유 재료가 이 요리의 주재료/양념으로 어떻게 쓰이는지와 조리시간·난이도·부족 재료 부담이 어떤지 중심으로 작성해.";
+
+        // why: 2.4B 한국어 모델이 영어 예시('Yet')를 보면 영어를 떠올리거나, 어미가 '~다'(해라체)로 흔들리는 현상을 방지하기 위함
+        // how: 영어 예시를 제거하고 순수 한글 + 존댓말('~습니다/~해요') 고정 규칙을 명시 (포맷 인자 4개는 기존과 동일)
+        // what we want: 영어/한자/반말 없이 일관된 존댓말의 순수 한국어 추천 이유 생성
+//        String userPrompt = String.format("""
+//                너는 한식맛ZIP AI 요리 도우미야.
+//                반드시 아래 제공된 레시피 정보에만 근거해서 각 레시피의 추천 이유를 자연스러운 한국어 한 문장(50~60자)으로 작성해.
+//                %s
+//                - '부족재료'에 있는 재료는 아예 문장에 언급하지 말고, 오직 '보유재료'와 레시피 제목·상황·조리시간만 활용해.
+//                - "~만드는 건 ~한 조리입니다" 같은 어색한 번역투를 쓰지 마.
+//                - 일치율(%%) 숫자는 문장에 쓰지 말고, 제공되지 않은 재료나 효능은 지어내지 마.
+//                - 아래 %d개 레시피 모두에 대해 하나도 빠짐없이 응답해.
+//                - 반드시 '~습니다/~해요' 존댓말과 순수 한글로만 작성하고, 영어·한자·'~다' 말투는 절대 쓰지 마.
+//
+//                [사용자 질문]: %s
+//                [추천 후보 레시피]:
+//                %s
+//                [출력 규칙]:
+//                - 반드시 하나의 JSON 배열([...])로만 응답하고, 레시피마다 []를 따로 열지 마.
+//                - 다른 설명은 절대 붙이지 마.
+//                [{"recipeId": 위 목록의 recipeId 숫자, "recommendReason": "..."}]
+//                """,
+//                focusRule,
+//                recipes.size(),
+//                hasQuestion ? question : "질문 없음 (보유 재료 기반 추천)",
+//                contextBuilder.toString()
+//        );
         
+        // 프롬포트 수정
+//        String userPrompt = String.format("""
+//                너는 한식맛ZIP AI 요리 도우미야.
+//                반드시 아래 레시피 정보에만 근거해 각 추천 이유를 ***40~50자 내외의 간결한 한국어 단문 한 문장**으로 작성해.
+//                %s
+//				- 반드시 '보유재료' 중 1~2개 이름과 조리시간·질문 의도를 문장에 포함해.
+//				- '부족재료'는 절대 언급하지 말고, 쉼표(,)로 문장을 길게 이어붙이지 마.
+//				- 일치율(%%) 숫자나 없는 재료·효능은 지어내지 마.
+//				- 아래 %d개 레시피 모두 빠짐없이 응답해.
+//				- 반드시 '~습니다/~해요' 존댓말과 순수 한글로만 작성하고, 영어·한자·'~다' 말투는 절대 쓰지 마.
+//
+//                [사용자 질문]: %s
+//                [추천 후보 레시피]:
+//                %s
+//                [출력 규칙]:
+//        		- 코드블록(```)이나 줄바꿈 설명 없이 아래 형태의 한 줄 JSON 배열로만 응답해.
+//                [{"recipeId": 위 목록의 recipeId 숫자, "recommendReason": "..."}]
+//                """,
+//                focusRule,
+//                recipes.size(),
+//                hasQuestion ? question : "질문 없음 (보유 재료 기반 추천)",
+//                contextBuilder.toString()
+//        );
+//        
+// 
+        
+        // 3차 수정
+     // why: 질문이 있을 때는 '질문과 무관한 레시피 제외'를, 질문이 없을 때는 '모든 후보 응답'을 지시해 규칙 충돌 방지
+        // how: hasQuestion 여부에 따라 focusRule을 분기
+        // what we want: DB에 없는 요리('미역국' 등)를 물으면 억지 추천 대신 빈 배열([]) 반환
+        String focusRule = hasQuestion
+        		? "사용자의 질문 조건(요리명, 종류, 조리시간, 상황 등)에 실제로 맞는 레시피만 골라 작성해. 특히 사용자가 특정 음식 이름을 요청했는데 목록에 그 음식이 없으면 비슷한 상황의 다른 음식으로 절대 대체하지 말고 반드시 []만 응답해."
+                        : "보유 재료가 이 요리에 어떻게 쓰이는지 중심으로 아래 " + recipes.size() + "개 레시피 모두 빠짐없이 응답해.";
+     
         
         String userPrompt = String.format("""
                 너는 한식맛ZIP AI 요리 도우미야.
-                반드시 아래 제공된 레시피 정보에만 근거해서 각 레시피의 추천 이유를 1~2문장(60자 내외)으로 작성해.
+                반드시 아래 레시피 정보에만 근거해 각 추천 이유를 40~50자 내외의 한국어 한 문장으로 작성해.
                 %s
-                일치율(%%) 숫자는 문장에 쓰지 말고, 제공되지 않은 재료나 조리 순서는 절대 지어내지 마.
-                아래 %d개 레시피 모두에 대해 하나도 빠짐없이 응답해.
+- 반드시 '보유재료' 중 1~2개 이름과 조리시간·질문 의도를 문장에 포함해.
+- '부족재료'는 절대 언급하지 말고, 쉼표(,)로 문장을 길게 이어붙이지 마.
+- 일치율(%%) 숫자나 없는 재료·효능은 지어내지 마.
+- 반드시 '~습니다/~해요' 존댓말과 순수 한글로만 작성하고, 영어·한자·'~다' 말투는 절대 쓰지 마.
 
                 [사용자 질문]: %s
                 [추천 후보 레시피]:
                 %s
                 [출력 규칙]:
-                - 반드시 아래 JSON 배열 형식으로만 응답하고 다른 설명은 절대 붙이지 마.
-                [{"recipeId": 1, "recommendReason": "..."}]
+- 코드블록(```)이나 설명 없이 아래 형태의 한 줄 JSON 배열로만 응답해.
+                [{"recipeId": 위 목록의 recipeId 숫자, "recommendReason": "..."}]
                 """,
                 focusRule,
-                recipes.size(),
                 hasQuestion ? question : "질문 없음 (보유 재료 기반 추천)",
                 contextBuilder.toString()
         );
         
         
-
-        Map<String, String> reasonMap = new java.util.HashMap<>();
+        
+        
+        
+        Map<String, String> reasonMap = new HashMap<>();
+        boolean llmParsed = false;
         try {
             ChatClient chatClient = chatClientBuilder.build();
             String rawResponse = chatClient.prompt()
@@ -456,6 +626,7 @@ public class RecipeServiceImpl implements RecipeService {
                         jsonArray,
                         new TypeReference<List<Map<String, Object>>>() {}
                 );
+            	llmParsed = true;
                 for (Map<String, Object> item : parsed) {
                     String id = String.valueOf(item.get("recipeId"));
                     String reason = item.get("recommendReason") == null ? "" : String.valueOf(item.get("recommendReason")).trim();
@@ -469,12 +640,43 @@ public class RecipeServiceImpl implements RecipeService {
         }
 
      // 각 레시피에 추천 이유 주입 (누락 시 메타데이터 기반 자연어 폴백)
+//        int fallbackCount = 0;
+//        
+//        for (Map<String, Object> recipe : recipes) {
+//            String id = String.valueOf(recipe.get("rcp_seq"));
+//            String reason = reasonMap.get(id);
+//
+//            if (reason == null || reason.isBlank()) {
+//                fallbackCount++;
+//                @SuppressWarnings("unchecked")
+//                List<String> have = (List<String>) recipe.get("haveIngredients");
+//                String haveText = (have == null || have.isEmpty()) ? "선택한 재료" : String.join(", ", have);
+//                String cookTime = recipe.get("cookTime") == null ? "간단하게" : String.valueOf(recipe.get("cookTime"));
+//                String category = recipe.get("rcp_pat2") == null ? "한식" : String.valueOf(recipe.get("rcp_pat2"));
+//
+//                reason = hasQuestion
+//                        ? String.format("보유하신 %s를 활용해 %s로 완성할 수 있는 %s 요리입니다.", haveText, cookTime, category)
+//                        : String.format("보유하신 %s로 %s로 부담 없이 만들기 좋은 %s 요리입니다.", haveText, cookTime, category);
+//            }
+//            recipe.put("recommendReason", reason);
+//        }
+//        return fallbackCount;
+        
+     // why: 질문이 있고 LLM이 정상적으로 JSON 필터링을 마쳤다면, 제외된 레시피를 폴백으로 다시 살리지 않기 위함
+        // how: hasQuestion && llmParsed인 경우 reasonMap에 없는 레시피를 리스트에서 제거하고, 파싱 실패나 질문 없을 때만 폴백 동작
+        // what we want: '미역국' 같은 무관한 질문 시 0건 반환, 일반/실패 시 안전한 폴백 유지
         int fallbackCount = 0;
-        for (Map<String, Object> recipe : recipes) {
+        Iterator<Map<String, Object>> it = recipes.iterator();
+        while (it.hasNext()) {
+            Map<String, Object> recipe = it.next();
             String id = String.valueOf(recipe.get("rcp_seq"));
             String reason = reasonMap.get(id);
 
             if (reason == null || reason.isBlank()) {
+                if (hasQuestion && llmParsed) {
+                    it.remove();
+                    continue;
+                }
                 fallbackCount++;
                 @SuppressWarnings("unchecked")
                 List<String> have = (List<String>) recipe.get("haveIngredients");
@@ -483,8 +685,8 @@ public class RecipeServiceImpl implements RecipeService {
                 String category = recipe.get("rcp_pat2") == null ? "한식" : String.valueOf(recipe.get("rcp_pat2"));
 
                 reason = hasQuestion
-                        ? String.format("보유하신 %s를 활용해 %s 안에 완성할 수 있는 %s 요리입니다.", haveText, cookTime, category)
-                        : String.format("보유하신 %s로 %s 안에 부담 없이 만들기 좋은 %s 요리입니다.", haveText, cookTime, category);
+                        ? String.format("보유하신 %s를 활용해 %s로 완성할 수 있는 %s 요리입니다.", haveText, cookTime, category)
+                        : String.format("보유하신 %s로 %s로 부담 없이 만들기 좋은 %s 요리입니다.", haveText, cookTime, category);
             }
             recipe.put("recommendReason", reason);
         }
