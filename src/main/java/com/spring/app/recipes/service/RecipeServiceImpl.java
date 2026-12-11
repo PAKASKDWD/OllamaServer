@@ -58,21 +58,26 @@ public class RecipeServiceImpl implements RecipeService {
 //			System.out.println("~~~ 확인용 textIngredients: " + textIngredients);
 			// ~~~ 확인용 textIngredients: 소고기 테스트 목이버섯 문어 미역 버터 치즈 다시마 조개 굴 달걀 우유 콩 콩나물 양파 당근 고추 대파 마늘 가지 애호박 오이 배추 상추 시금치 양배추 무
 			
+			// 데이터 정제 질문에 대해서 여러 공백이나 특수문자 자음만 있는 경우 제거
 			String textQuestion = cleanQuestionForEmbedding(question);
 			
 			// 1. 질문 유무에 따른 검색 쿼리 조합
 			String searchQuery = textQuestion.isEmpty()
 					? "재료: " + textIngredients
 					: textQuestion + "\n재료: " + textIngredients;
+			
+			
 			log.info("[VectorStore 검색 쿼리] {}", searchQuery);
 			
 			
 			
-			
+			// PGVector 유사도 검색 시간 측정용
 			long totalStart = System.currentTimeMillis();
 			
 			
-			
+
+			// 질문 + 재료로 유사도 검색 진행 이걸 재료로 유사도 검색해서 15개로 줄이고
+			// 2차로 질문이 존재한다면 이걸로 유사도 검색하는 방법은 어떤가
 			
 			// 2. PGVector 유사도 검색 실행 (후보 최대 15개 조회)
 			List<Document> docs = vectorStore.similaritySearch(
@@ -87,7 +92,7 @@ public class RecipeServiceImpl implements RecipeService {
 			// why: 질문과 재료를 함께 검색하면 재료 10개에 질문 1단어가 묻히므로, 질문 단독 유사도(qScore)를 별도 측정해 실제 관련성 확인
 			// how: textQuestion이 비어있지 않을 때만 질문 단독으로 vectorStore를 조회해 recipeId별 질문 유사도 맵 생성
 			// what we want: 없는 요리('미역국') vs 있는 요리('해장국') vs 일반 질문의 qScore 분포 비교
-			Map<String, Double> questionScoreMap = new java.util.HashMap<>();
+			Map<String, Double> questionScoreMap = new HashMap<>();
 			if (!textQuestion.isEmpty()) {
 				List<Document> qDocs = vectorStore.similaritySearch(
 						SearchRequest.builder()
@@ -107,11 +112,9 @@ public class RecipeServiceImpl implements RecipeService {
 			}
 			
 			
-			
+
+			// PGVector 유사도 검색 시간 측정 끝
 			long searchEnd = System.currentTimeMillis();
-			
-			
-			
 			
 			
 			
@@ -121,6 +124,7 @@ public class RecipeServiceImpl implements RecipeService {
 			}
 			
 			// PostgreSQL pgVector 유사 검색
+			// 이 유사도 검색과 위의 유사도 검색은 무엇인 다른가?
 //			List<Map<String, Object>> recipes = recipeMapper.findBySimilarRecipes(vectorString, 5);
 			                                    // 두번째 파리미터값인 5는 LIMIT 의 값으로 PostgreSQL 에서 SELECT 조회 결과의 최대 행(row) 개수를 제한하는 구문으로 사용되어지는 값임.
 			
@@ -129,6 +133,7 @@ public class RecipeServiceImpl implements RecipeService {
 			// 이를 토대로 추천 레시피에 필요한 전체 재료중 존재하는 재료와 부족한 재료를 알려주기 위한 것에 사용하기 위한것임.
 			Set<String> ownedIngredients = normalizeOwnedIngredients(ingredients);
 			
+			// js에 보내주기 위한 결과 List
 			List<Map<String , Object>> results = new ArrayList<>();
 			
 			// metadata 꺼내기 + 재료 일치율 계산
@@ -175,7 +180,7 @@ public class RecipeServiceImpl implements RecipeService {
                 }
                 
              // 8000번 JS(renderRecipes)가 기대하는 키 이름에 맞춰 조립
-                Map<String, Object> recipeMap = new java.util.HashMap<>();
+                Map<String, Object> recipeMap = new HashMap<>();
                 recipeMap.put("rcp_seq", meta.get("recipeId"));
                 recipeMap.put("rcp_nm", meta.get("title"));
                 recipeMap.put("rcp_pat2", typeCa);
@@ -198,12 +203,13 @@ public class RecipeServiceImpl implements RecipeService {
 			}
 			
 			// 질문에 "10분 이내", "1시간" 같은 시간 조건이 있으면 최대 허용 분(minute) 추출 (없으면 null)
+			// 파라미터를 Object로 줬는데 왜냐하면 다른 시간들도 사용하기 때문임
 			Integer maxMinutes = parseMinutes(textQuestion);
 			
 
 			
 			// 튜닝 4
-			// 임베딩 모델은 10 20 30 등 숫자가 서로 다른 언어로 구분할 수 있지만
+			// 임베딩 모델은 10 20 30 등 숫자가 서로 다른 숫자임을 구분할 수 있지만
 			// 10 <= 30 이라는 크기 단위 계산은 불가능하다
 			// 그래서 DB나 자바 코드에서 숫자/조건 필터를 먼저 거치고 통과한 문서만 LLM에 넘기는 것이 효과적이다.
 
@@ -212,6 +218,8 @@ public class RecipeServiceImpl implements RecipeService {
 			List<Map<String, Object>> candidates = results.stream()
 					 								      .filter(r -> (int)r.get("matchRate") > 0)
 					 								      .collect(Collectors.toList());
+			
+			
 			// why: '미역국'처럼 DB에 없는 요리나 질문과 무관한 후보가 재료 일치만으로 추천되는 것을 차단
 			// how: 질문이 있을 때만 질문 단독 유사도(questionScore) 0.5 이상인 후보만 남김
 			// what we want: 없는 요리는 LLM 호출 없이 0건 즉시 반환, 있는 요리는 무관한 후보를 미리 줄여 속도 향상
@@ -325,8 +333,9 @@ public class RecipeServiceImpl implements RecipeService {
 	    if (textObj == null) {
 	        return null;
 	    }
-	    String text = String.valueOf(textObj);
 
+	    String text = String.valueOf(textObj);
+	    
 	    Matcher hourMatcher = Pattern.compile("(\\d+)\\s*시간").matcher(text);
 	    if (hourMatcher.find()) {
 	        return Integer.parseInt(hourMatcher.group(1)) * 60;

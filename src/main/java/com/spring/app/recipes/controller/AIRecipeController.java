@@ -30,7 +30,10 @@ public class AIRecipeController {
     @PostMapping("/recommend") // 메서드에 /recommend 필수! -> 합쳐서 /hansikmatzip/recipes/recommend
     public List<Map<String, Object>> handleRecommend(@RequestBody Map<String, Object> request) {
 
-        @SuppressWarnings("unchecked")
+        @SuppressWarnings("unchecked")   
+        // 이미 List로 넘겨줬는데 이걸 굳이 또 형변환 함?
+        // 변수에 저장할 때 List<String>을 두어서 이걸 강제 형변환 해줘야 저장이 될 수 있음
+        // 왜냐하면 파라미터는 Map<String, Object> Object 이기 떄문임
         List<String> ingredients = (List<String>) request.get("ingredients");
         String question = request.get("question") == null ? "" : String.valueOf(request.get("question")).trim();
 
@@ -39,6 +42,7 @@ public class AIRecipeController {
         log.info("[8004 AI 서버 수신 확인] question    : {}", question);
         log.info("========================================");
 
+        // 재료 리스트와 질문 넘겨줌
         return recipeService.recommendRecipes(ingredients, question);
     }
     
