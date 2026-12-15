@@ -19,7 +19,8 @@ import org.springframework.ai.document.Document;
 import org.springframework.ai.vectorstore.SearchRequest;
 import org.springframework.ai.vectorstore.VectorStore;
 import org.springframework.stereotype.Service;
-
+import org.springframework.ai.vectorstore.filter.Filter;	
+import org.springframework.ai.vectorstore.filter.FilterExpressionBuilder;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import tools.jackson.core.type.TypeReference;
@@ -48,6 +49,14 @@ public class RecipeServiceImpl implements RecipeService {
 	private final ChatClient.Builder chatClientBuilder;
 	private final ObjectMapper objectMapper;
 
+	private static final Pattern TIME_LIMIT = Pattern.compile(
+	        "(?:(\\d+)\\s*시간\\s*(?:(\\d+)\\s*분|(반))?|(\\d+)\\s*분)\\s*(?:이내|이하|미만|안|내|만에|컷)");
+
+	// 클래스 필드
+	private static final List<String> COOK_TIMES = List.of(
+	        "5분이내", "10분이내", "15분이내", "20분이내",
+	        "30분이내", "60분이내", "90분이내", "2시간이내", "2시간이상");
+	
 	@Override
 	public List<Map<String, Object>> recommendRecipes(List<String> ingredients, String question) {
 		
@@ -70,12 +79,27 @@ public class RecipeServiceImpl implements RecipeService {
 			log.info("[VectorStore 검색 쿼리] {}", searchQuery);
 			
 			
+			// 질문에 "10분 이내", "1시간" 같은 시간 조건이 있으면 최대 허용 분(minute) 추출 (없으면 null)
+			// 파라미터를 Object로 줬는데 왜냐하면 다른 시간들도 사용하기 때문임
+			Integer maxMinutes = parseMaxMinutes(question);
+			
+			Filter.Expression timeFilter = null;
+			if (maxMinutes != null) {
+			    List<Object> allowed = COOK_TIMES.stream()
+			            .filter(t -> !t.contains("이상"))
+			            .filter(t -> parseMinutes(t) <= maxMinutes)
+			            .collect(Collectors.toList());
+
+			    if (allowed.isEmpty()) return Collections.emptyList();
+			    timeFilter = new FilterExpressionBuilder().in("cookTime", allowed).build();
+			}
+			log.info("[시간 필터] maxMinutes={}, filter={}", maxMinutes, timeFilter);
+			
 			
 			// PGVector 유사도 검색 시간 측정용
 			long totalStart = System.currentTimeMillis();
-			
-			
 
+			
 			// 질문 + 재료로 유사도 검색 진행 이걸 재료로 유사도 검색해서 15개로 줄이고
 			// 2차로 질문이 존재한다면 이걸로 유사도 검색하는 방법은 어떤가
 			
@@ -85,6 +109,7 @@ public class RecipeServiceImpl implements RecipeService {
 							.query(searchQuery)
 							.topK(15)
 							.similarityThreshold(0.3)
+			                .filterExpression(timeFilter)
 							.build()
 			);
 			
@@ -97,8 +122,9 @@ public class RecipeServiceImpl implements RecipeService {
 				List<Document> qDocs = vectorStore.similaritySearch(
 						SearchRequest.builder()
 								.query(textQuestion)
-								.topK(15)
+								.topK(50)
 								.similarityThreshold(0.2)
+				                .filterExpression(timeFilter)
 								.build()
 				);
 				if (qDocs != null) {
@@ -202,11 +228,17 @@ public class RecipeServiceImpl implements RecipeService {
                 results.add(recipeMap);
 			}
 			
-			// 질문에 "10분 이내", "1시간" 같은 시간 조건이 있으면 최대 허용 분(minute) 추출 (없으면 null)
-			// 파라미터를 Object로 줬는데 왜냐하면 다른 시간들도 사용하기 때문임
-			Integer maxMinutes = parseMinutes(textQuestion);
-			
 
+			if (maxMinutes != null) {
+			    List<Object> allowed = COOK_TIMES.stream()
+			            .filter(t -> !t.contains("이상"))
+			            .filter(t -> parseMinutes(t) <= maxMinutes)
+			            .collect(Collectors.toList());
+
+			    if (allowed.isEmpty()) return Collections.emptyList();
+			    timeFilter = new FilterExpressionBuilder().in("cookTime", allowed).build();
+			}
+			log.info("[시간 필터] maxMinutes={}, filter={}", maxMinutes, timeFilter);
 			
 			// 튜닝 4
 			// 임베딩 모델은 10 20 30 등 숫자가 서로 다른 숫자임을 구분할 수 있지만
@@ -220,27 +252,13 @@ public class RecipeServiceImpl implements RecipeService {
 					 								      .collect(Collectors.toList());
 			
 			
-			// why: '미역국'처럼 DB에 없는 요리나 질문과 무관한 후보가 재료 일치만으로 추천되는 것을 차단
-			// how: 질문이 있을 때만 질문 단독 유사도(questionScore) 0.5 이상인 후보만 남김
-			// what we want: 없는 요리는 LLM 호출 없이 0건 즉시 반환, 있는 요리는 무관한 후보를 미리 줄여 속도 향상
-			if (!textQuestion.isEmpty()) {
+			// why: 시간 조건("15분 안에" 등)이 있는 질문은 qScore가 0.45대로 낮게 나와도 실제로는 조건에 맞는 10~15분 요리가 탈락할 수 있음
+			// how: 시간 조건이 없을 때(maxMinutes == null)만 qScore >= 0.48 필터를 적용하고, 시간 조건이 있을 때는 아래 timeMatched에 맡김
+			// what we want: "15분 이내" 질문에서 양배추두부찜(10분이내) 등 조건 충족 레시피가 누락 없이 전부 살아남음
+			if (!textQuestion.isEmpty() && maxMinutes == null) {
 				candidates = candidates.stream()
-						.filter(r -> ((Number) r.getOrDefault("questionScore", 0.0)).doubleValue() >= 0.5)
+						.filter(r -> ((Number) r.getOrDefault("questionScore", 0.0)).doubleValue() >= 0.48)
 						.collect(Collectors.toList());
-			}
-			
-			// 질문에 시간 제한이 있고 조건을 만족하는 요리가 1개 이상이면 시간 초과 요리는 제외
-			if(maxMinutes != null) {
-				List<Map<String, Object>> timeMatched = candidates.stream()
-						.filter(r ->{
-							Integer cookMin = parseMinutes(r.get("cookTime"));
-							return cookMin != null && cookMin <= maxMinutes;
-						})
-						.collect(Collectors.toList());
-				
-				if(!timeMatched.isEmpty()) {
-					candidates = timeMatched;
-				}
 			}
 			
 			
@@ -325,6 +343,24 @@ public class RecipeServiceImpl implements RecipeService {
 	    return score;
 	}
 
+	
+	// why: 제외 표현(이상/넘는 등)을 일일이 나열하는 블랙리스트 방식은 누락이 생기기 쉬워, 상한선 표현만 허용하는 화이트리스트 방식으로 전환
+	// how: 숫자+시간/분 뒤에 (이내|이하|미만|안에|안으로|내로|만에|컷)이 붙은 경우에만 최대 시간 추출
+	// what we want: "15분 이내/안에/만에"만 <=15 필터를 적용하고, "15분 이상/정도/걸리는" 등은 역방향 필터가 절대 걸리지 않게 보호
+	private Integer parseMaxMinutes(String question) {
+	    if (question == null) return null;
+
+	    Matcher m = TIME_LIMIT.matcher(question);
+	    if (!m.find()) return null;
+
+	    if (m.group(4) != null) return Integer.parseInt(m.group(4));
+
+	    int minutes = Integer.parseInt(m.group(1)) * 60;
+	    if (m.group(2) != null) minutes += Integer.parseInt(m.group(2));
+	    else if (m.group(3) != null) minutes += 30;
+	    return minutes;
+	}
+		
 	/**
 	 * [조리시간/질문 시간 추출 도우미]
 	 * 왜: "10분 이내 초간단 요리"나 DB의 "10분이내", "1시간이내" 문자열을 숫자(분)로 비교하기 위함입니다.
@@ -509,8 +545,6 @@ public class RecipeServiceImpl implements RecipeService {
         // 프롬프트용 레시피 요약 블록 조립
         StringBuilder contextBuilder = new StringBuilder();
         for (Map<String, Object> recipe : recipes) {
-        	String rawContent = recipe.get("content") == null ? "" : String.valueOf(recipe.get("content")).replace("\n", " / ");
-            String shortContent = rawContent.length() > 120 ? rawContent.substring(0, 120) + "..." : rawContent;
             
             
             contextBuilder.append("- recipeId: ").append(recipe.get("rcp_seq"))
@@ -589,9 +623,9 @@ public class RecipeServiceImpl implements RecipeService {
         // how: hasQuestion 여부에 따라 focusRule을 분기
         // what we want: DB에 없는 요리('미역국' 등)를 물으면 억지 추천 대신 빈 배열([]) 반환
         String focusRule = hasQuestion
-        		? "사용자의 질문 조건(요리명, 종류, 조리시간, 상황 등)에 실제로 맞는 레시피만 골라 작성해. 특히 사용자가 특정 음식 이름을 요청했는데 목록에 그 음식이 없으면 비슷한 상황의 다른 음식으로 절대 대체하지 말고 반드시 []만 응답해."
-                        : "보유 재료가 이 요리에 어떻게 쓰이는지 중심으로 아래 " + recipes.size() + "개 레시피 모두 빠짐없이 응답해.";
-     
+                ? "사용자의 질문 조건(요리명, 종류, 조리시간, 상황 등)에 실제로 맞는 레시피만 골라 작성해. 특히 사용자가 특정 음식 이름을 요청했는데 목록에 그 음식이 없으면 비슷한 상황의 다른 음식으로 절대 대체하지 말고 반드시 []만 응답해."
+                  + " 조리시간 조건은 이미 검증했으니 시간을 이유로 레시피를 제외하지 마."
+                : "보유 재료가 이 요리에 어떻게 쓰이는지 중심으로 아래 " + recipes.size() + "개 레시피 모두 빠짐없이 응답해.";
         
         String userPrompt = String.format("""
                 너는 한식맛ZIP AI 요리 도우미야.
